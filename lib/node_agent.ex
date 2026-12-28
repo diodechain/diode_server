@@ -94,7 +94,7 @@ defmodule NodeAgent do
          [
            {"PRIVATE", Base16.encode(Wallet.privkey!(Diode.wallet()))},
            {"DATA_DIR", Diode.data_dir("diode_node")},
-           {"CHAINS_DIODE_WS", "!http://localhost:#{Diode.rpc_port()}/ws"},
+           {"CHAINS_DIODE_WS", "!ws://localhost:#{Diode.rpc_port()}/ws"},
            {"CHAINS_DIODE_RPC", "!http://localhost:#{Diode.rpc_port()}"},
            {"PARENT_CWD", File.cwd!()}
            | unset_env()
