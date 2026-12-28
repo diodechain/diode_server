@@ -142,17 +142,21 @@ defmodule Network.EdgeV2 do
         tx = Chain.Transaction.from_rlp(tx)
 
         err =
-          Chain.with_peak(fn peak ->
-            # Peak is State.lock'd in cache; clone/1 forks a writable candidate.
-            state = Chain.Block.state(peak) |> Chain.State.clone()
+          if not Chain.Transaction.valid_chain_id?(tx) do
+            "Transaction failed: :invalid_chain_id"
+          else
+            Chain.with_peak(fn peak ->
+              # Peak is State.lock'd in cache; clone/1 forks a writable candidate.
+              state = Chain.Block.state(peak) |> Chain.State.clone()
 
-            case Chain.Transaction.apply(tx, peak, state) do
-              {:ok, _state, %{msg: :ok}} -> nil
-              {:ok, _state, rcpt} -> "Transaction exception: #{rcpt.msg}"
-              {:error, :nonce_too_high} -> nil
-              {:error, reason} -> "Transaction failed: #{inspect(reason)}"
-            end
-          end)
+              case Chain.Transaction.apply(tx, peak, state) do
+                {:ok, _state, %{msg: :ok}} -> nil
+                {:ok, _state, rcpt} -> "Transaction exception: #{rcpt.msg}"
+                {:error, :nonce_too_high} -> nil
+                {:error, reason} -> "Transaction failed: #{inspect(reason)}"
+              end
+            end)
+          end
 
         # Adding transacton, even when :nonce_too_high
         if err == nil do
