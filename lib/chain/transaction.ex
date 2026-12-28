@@ -32,6 +32,11 @@ defmodule Chain.Transaction do
   def to(%Chain.Transaction{to: to}), do: to
   def chain_id(%Chain.Transaction{chain_id: chain_id}), do: chain_id
 
+  @spec valid_chain_id?(Chain.Transaction.t()) :: boolean()
+  def valid_chain_id?(%Chain.Transaction{chain_id: chain_id}) do
+    chain_id == nil or chain_id == Diode.chain_id()
+  end
+
   @spec from_rlp(binary()) :: Chain.Transaction.t()
   def from_rlp(bin) do
     [nonce, gas_price, gas_limit, to, value, init, rec, r, s] = Rlp.decode!(bin)
@@ -158,7 +163,7 @@ defmodule Chain.Transaction do
 
   @spec hash(Chain.Transaction.t()) :: binary()
   def hash(tx) do
-    to_rlp(tx) |> Rlp.encode!() |> RemoteChain.transaction_hash(chain_id(tx)).()
+    to_rlp(tx) |> Rlp.encode!() |> Diode.hash()
   end
 
   @spec to_message(Chain.Transaction.t()) :: binary()

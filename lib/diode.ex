@@ -61,20 +61,9 @@ defmodule Diode do
         []
       end
 
-    {:ok, cache} =
-      DetsPlus.open_file(:remoterpc_cache,
-        file: data_dir("remoterpc.cache"),
-        auto_save_memory: 100_000_000,
-        page_cache_memory: 100_000_000
-      )
-
-    cache = DetsPlus.LRU.new(cache, 1000, fn value -> value != nil end)
-
     if NodeAgent.available?() do
       NodeAgent.stop()
     end
-
-    RemoteChain.RPCCache.set_optimistic_caching(false)
 
     base_children = [
       worker(Stats, []),
@@ -85,9 +74,6 @@ defmodule Diode do
       worker(Chain, [ets_extra]),
       worker(PubSub, [args]),
       worker(Chain.Pool, [args])
-      | Enum.map(RemoteChain.chains(), fn chain ->
-          supervisor(RemoteChain.Sup, [chain, [cache: cache]], {RemoteChain.Sup, chain})
-        end)
     ]
 
     children =
@@ -115,7 +101,6 @@ defmodule Diode do
       start_child!(worker(NodeAgent, []))
     end
 
-    start_child!(worker(BridgeMonitor, [[]]))
     start_child!(worker(Chain.Worker, [worker_mode()]))
   end
 
@@ -155,9 +140,9 @@ defmodule Diode do
     %{id: module, start: {Diode, :start_worker, [module, args]}}
   end
 
-  defp supervisor(module, args \\ [], id \\ nil) do
+  defp supervisor(module, args \\ []) do
     %{
-      id: id || module,
+      id: module,
       start: {Diode, :start_worker, [module, args]},
       shutdown: :infinity,
       type: :supervisor

@@ -268,7 +268,7 @@ defmodule Network.PeerHandler do
   end
 
   defp handle_msg([@publish, %Chain.Transaction{} = tx], state) do
-    if Chain.Transaction.valid?(tx) do
+    if Chain.Transaction.valid?(tx) and Chain.Transaction.valid_chain_id?(tx) do
       Chain.Pool.add_transaction(tx)
       {[@response, @publish, "ok"], state}
     else

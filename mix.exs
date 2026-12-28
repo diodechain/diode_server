@@ -104,13 +104,11 @@ defmodule Diode.Mixfile do
   defp deps do
     [
       {:ezstd, "~> 1.2"},
-      {:dets_plus, "~> 2.0"},
       {:benchee, "~> 1.0", only: :benchmark},
       {:debouncer, "~> 1.0"},
       {:eblake2, "~> 1.0"},
       {:elixir_make, "~> 0.4", runtime: false},
       {:ex_doc, "~> 0.28", only: :dev, runtime: false},
-      {:httpoison, "~> 2.0"},
       {:keccakf1600, github: "diodechain/erlang-keccakf1600"},
       {:libsecp256k1, github: "diodechain/libsecp256k1"},
       {:oncrash, "~> 0.0"},
@@ -118,7 +116,6 @@ defmodule Diode.Mixfile do
       {:poison, "~> 4.0"},
       {:profiler, github: "dominicletz/profiler"},
       {:sqlitex, github: "diodechain/sqlitex"},
-      {:websockex, "~> 0.5"},
       {:while, "~> 0.2"},
 
       # linting

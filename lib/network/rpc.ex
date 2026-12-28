@@ -154,24 +154,31 @@ defmodule Network.Rpc do
         bintx = Base16.decode(hextx)
         tx = Chain.Transaction.from_rlp(bintx)
 
-        # Testing transaction
-        {res, code, err} =
-          Chain.with_peak(fn peak ->
-            apply_transaction(tx, peak)
-          end)
-
-        # Adding transacton, even when :nonce_too_high
-        if err == nil or err["code"] == -32001 do
-          Chain.Pool.add_transaction(tx, true)
-
-          if Diode.dev_mode?() do
-            Chain.Worker.work()
-          end
-
-          res = Base16.encode(Chain.Transaction.hash(tx))
-          result(res, 200)
+        if not Chain.Transaction.valid_chain_id?(tx) do
+          result(nil, 400, %{
+            "message" => "Transaction failed: invalid chain_id #{inspect(tx.chain_id)}",
+            "code" => -33000
+          })
         else
-          {res, code, err}
+          # Testing transaction
+          {res, code, err} =
+            Chain.with_peak(fn peak ->
+              apply_transaction(tx, peak)
+            end)
+
+          # Adding transacton, even when :nonce_too_high
+          if err == nil or err["code"] == -32001 do
+            Chain.Pool.add_transaction(tx, true)
+
+            if Diode.dev_mode?() do
+              Chain.Worker.work()
+            end
+
+            res = Base16.encode(Chain.Transaction.hash(tx))
+            result(res, 200)
+          else
+            {res, code, err}
+          end
         end
 
       "eth_pendingTransactions" ->
