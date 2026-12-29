@@ -200,7 +200,7 @@ defmodule Kademlia do
 
       id =
         case node_id do
-          nil -> Wallet.new()
+          nil -> nil
           str -> Wallet.from_address(Base16.decode(str))
         end
 

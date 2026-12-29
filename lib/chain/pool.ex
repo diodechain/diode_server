@@ -7,6 +7,19 @@ defmodule Chain.Pool do
   defstruct transactions: %{}
   @type t :: %Chain.Pool{}
 
+  @max_pool_size 10_000
+  @max_nonce_gap 64
+
+  def max_pool_size(), do: @max_pool_size
+  def max_nonce_gap(), do: @max_nonce_gap
+
+  @spec within_nonce_gap?(Transaction.t(), Chain.State.t(), non_neg_integer()) :: boolean()
+  def within_nonce_gap?(%Transaction{} = tx, %Chain.State{} = state, max_gap \\ @max_nonce_gap) do
+    from = Transaction.from(tx)
+    current = Chain.State.ensure_account(state, from).nonce
+    Transaction.nonce(tx) - current <= max_gap
+  end
+
   @spec start_link(any()) :: :ignore | {:error, any()} | {:ok, pid()}
   def start_link(_opts) do
     GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
@@ -33,24 +46,36 @@ defmodule Chain.Pool do
     end)
   end
 
-  @spec add_transaction(Transaction.t(), boolean()) :: Transaction.t()
+  @spec add_transaction(Transaction.t(), boolean()) :: Transaction.t() | {:error, :pool_full}
   def add_transaction(%Transaction{} = tx, broadcast \\ false) do
     key = Transaction.hash(tx)
 
-    exists =
+    result =
       call(fn pool = %{transactions: old_txs}, _from ->
-        new_txs = Map.put(old_txs, key, tx)
-        {:reply, Map.has_key?(old_txs, key), %{pool | transactions: new_txs}}
+        exists = Map.has_key?(old_txs, key)
+
+        if not exists and map_size(old_txs) >= @max_pool_size do
+          {:reply, :pool_full, pool}
+        else
+          new_txs = Map.put(old_txs, key, tx)
+          {:reply, {:ok, exists}, %{pool | transactions: new_txs}}
+        end
       end)
 
-    if broadcast do
-      Kademlia.broadcast(tx)
-    else
-      if not exists, do: Kademlia.relay(tx)
-    end
+    case result do
+      :pool_full ->
+        {:error, :pool_full}
 
-    Chain.Worker.update()
-    tx
+      {:ok, exists} ->
+        if broadcast do
+          Kademlia.broadcast(tx)
+        else
+          if not exists, do: Kademlia.relay(tx)
+        end
+
+        Chain.Worker.update()
+        tx
+    end
   end
 
   def replace_transaction(old_tx, new_tx) do

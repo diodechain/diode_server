@@ -282,7 +282,10 @@ defmodule Network.Server do
     {:noreply, %{state | acceptors: acceptors}}
   end
 
-  defp do_accept(state, port) do
+  @max_concurrent_handshakes 128
+  @handshake_timeout_ms 10_000
+
+  defp do_accept(state, port, in_flight \\ :atomics.new(1, signed: true)) do
     case :ssl.transport_accept(state.sockets[port], 1000) do
       {:error, :timeout} ->
         :ok
@@ -292,24 +295,36 @@ defmodule Network.Server do
         Logger.info("#{state.protocol} Anomaly - Connection closed before TLS handshake")
 
       {:ok, newSocket} ->
-        spawn_link(fn ->
-          peername = :ssl.peername(newSocket)
+        if :atomics.add_get(in_flight, 1, 1) > @max_concurrent_handshakes do
+          :atomics.sub(in_flight, 1, 1)
+          :ssl.close(newSocket)
+          Logger.warning("#{state.protocol} Rejected connection: handshake limit reached")
+        else
+          spawn(fn ->
+            try do
+              peername = :ssl.peername(newSocket)
 
-          with {:ok, {_address, _port}} <- peername,
-               {:ok, newSocket2} <- :ssl.handshake(newSocket, 45000) do
-            worker = start_worker!(state, :init)
-            :ok = :ssl.controlling_process(newSocket2, worker)
-            send(worker, {:init, newSocket2})
-          else
-            {:error, error} ->
-              Logger.warning(
-                "#{state.protocol} Handshake error: #{inspect(error)} #{inspect(peername)}"
-              )
-          end
-        end)
+              with {:ok, {_address, _port}} <- peername,
+                   {:ok, newSocket2} <- :ssl.handshake(newSocket, @handshake_timeout_ms) do
+                worker = start_worker!(state, :init)
+                :ok = :ssl.controlling_process(newSocket2, worker)
+                send(worker, {:init, newSocket2})
+              else
+                {:error, error} ->
+                  :ssl.close(newSocket)
+
+                  Logger.warning(
+                    "#{state.protocol} Handshake error: #{inspect(error)} #{inspect(peername)}"
+                  )
+              end
+            after
+              :atomics.sub(in_flight, 1, 1)
+            end
+          end)
+        end
     end
 
-    do_accept(state, port)
+    do_accept(state, port, in_flight)
   end
 
   defp start_worker!(state, cmd) do

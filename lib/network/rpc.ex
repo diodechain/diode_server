@@ -12,37 +12,35 @@ defmodule Network.Rpc do
     {:nowarn_function, execute_std: 3}
   ]
 
+  @max_batch_size 100
+
   def handle_jsonrpc(rpcs, opts \\ [])
 
   def handle_jsonrpc(%{"_json" => rpcs}, opts) when is_list(rpcs) do
     handle_jsonrpc(rpcs, opts)
   end
 
+  def handle_jsonrpc([], _opts) do
+    {400, %{"jsonrpc" => "2.0", "id" => nil, "error" => %{"message" => "Empty batch request"}}}
+  end
+
+  def handle_jsonrpc(rpcs, _opts) when is_list(rpcs) and length(rpcs) > @max_batch_size do
+    {400,
+     %{
+       "jsonrpc" => "2.0",
+       "id" => nil,
+       "error" => %{"message" => "Batch request exceeds max size (#{@max_batch_size})"}
+     }}
+  end
+
   def handle_jsonrpc(rpcs, opts) when is_list(rpcs) do
-    [head | rest] = Enum.chunk_every(rpcs, 100)
-
-    tasks =
-      Enum.map(rest, fn rpcs ->
-        Task.async(fn ->
-          Enum.map(rpcs, fn rpc ->
-            {_status, body} = handle_jsonrpc(rpc, opts)
-            body
-          end)
-        end)
-      end)
-
-    head_body =
-      Enum.map(head, fn rpc ->
+    body =
+      Enum.map(rpcs, fn rpc ->
         {_status, body} = handle_jsonrpc(rpc, opts)
         body
       end)
 
-    rest_body =
-      Enum.flat_map(tasks, fn taskref ->
-        Task.await(taskref, :infinity)
-      end)
-
-    {200, head_body ++ rest_body}
+    {200, body}
   end
 
   def handle_jsonrpc(body_params, opts) when is_map(body_params) do
@@ -166,18 +164,33 @@ defmodule Network.Rpc do
               apply_transaction(tx, peak)
             end)
 
-          # Adding transacton, even when :nonce_too_high
-          if err == nil or err["code"] == -32001 do
-            Chain.Pool.add_transaction(tx, true)
+          allow_high_nonce =
+            err["code"] == -32001 and
+              Chain.with_peak_state(fn state -> Chain.Pool.within_nonce_gap?(tx, state) end)
 
-            if Diode.dev_mode?() do
-              Chain.Worker.work()
-            end
+          cond do
+            err == nil or allow_high_nonce ->
+              case Chain.Pool.add_transaction(tx, true) do
+                {:error, :pool_full} ->
+                  result(nil, 503, %{"message" => "Transaction pool is full", "code" => -32005})
 
-            res = Base16.encode(Chain.Transaction.hash(tx))
-            result(res, 200)
-          else
-            {res, code, err}
+                _tx ->
+                  if Diode.dev_mode?() do
+                    Chain.Worker.work()
+                  end
+
+                  res = Base16.encode(Chain.Transaction.hash(tx))
+                  result(res, 200)
+              end
+
+            err["code"] == -32001 ->
+              result(nil, 400, %{
+                "message" => "Transaction failed: nonce gap too large",
+                "code" => -32001
+              })
+
+            true ->
+              {res, code, err}
           end
         end
 
@@ -364,13 +377,25 @@ defmodule Network.Rpc do
         end
 
       "eth_getLogs" ->
-        [%{"fromBlock" => blockRef}] = params
+        case params do
+          [%{"blockHash" => block_hash}] when is_binary(block_hash) ->
+            try do
+              with_block(block_hash, &Block.logs/1)
+              |> result()
+            catch
+              :notfound -> result([])
+            end
 
-        try do
-          with_block(blockRef, &Block.logs/1)
-          |> result()
-        catch
-          :notfound -> result([])
+          [%{"fromBlock" => block_ref}] when is_binary(block_ref) or is_integer(block_ref) ->
+            try do
+              with_block(block_ref, &Block.logs/1)
+              |> result()
+            catch
+              :notfound -> result([])
+            end
+
+          _ ->
+            result(nil, 400, %{"message" => "Invalid eth_getLogs params", "code" => -32602})
         end
 
       # eth_getLogs [#{<<"fromBlock">> => <<"0x7">>}]

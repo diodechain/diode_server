@@ -144,8 +144,8 @@ defmodule Network.PeerHandler do
           {:ssl, _socket, msg} ->
             msg = decode(msg)
 
-            case hd(msg) do
-              @hello ->
+            case msg do
+              [@hello | _] ->
                 handle_msg(msg, state)
 
               _ ->
@@ -360,9 +360,15 @@ defmodule Network.PeerHandler do
       _other ->
         # Creating a second round to finish this, need to
         # retop the last call
-        {{:value, call}, calls} = :queue.out(state.calls)
-        calls = :queue.in(call, calls)
-        ssl_send(%{state | calls: calls}, [@publish, parents])
+        case :queue.out(state.calls) do
+          {{:value, call}, calls} ->
+            calls = :queue.in(call, calls)
+            ssl_send(%{state | calls: calls}, [@publish, parents])
+
+          {:empty, _calls} ->
+            log(state, "ignoring unsolicited missing_parent response")
+            {:noreply, state}
+        end
     end
   end
 
@@ -473,13 +479,18 @@ defmodule Network.PeerHandler do
   end
 
   defp respond(state, msg) do
-    {{:value, {_call, from}}, calls} = :queue.out(state.calls)
+    case :queue.out(state.calls) do
+      {{:value, {_call, from}}, calls} ->
+        if from != nil do
+          :ok = GenServer.reply(from, msg)
+        end
 
-    if from != nil do
-      :ok = GenServer.reply(from, msg)
+        {:noreply, %{state | calls: calls}}
+
+      {:empty, _calls} ->
+        log(state, "ignoring unsolicited response: #{inspect(msg)}")
+        {:noreply, state}
     end
-
-    {:noreply, %{state | calls: calls}}
   end
 
   defp ssl_send(state = %{socket: socket, last_send: prev}, data) do

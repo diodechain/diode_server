@@ -36,7 +36,13 @@ defmodule Network.RpcHttp do
   end
 
   get "/status" do
-    json_resp(cors(conn), 200, Network.Status.summary())
+    conn = cors(conn)
+
+    if status_authorized?(conn) do
+      json_resp(conn, 200, Network.Status.summary())
+    else
+      json_resp(conn, 401, %{"error" => "unauthorized"})
+    end
   end
 
   post "/" do
@@ -60,6 +66,20 @@ defmodule Network.RpcHttp do
 
   defp json_resp(conn, status, body) do
     send_resp(conn, status, Poison.encode!(body))
+  end
+
+  defp status_authorized?(conn) do
+    case System.get_env("STATUS_TOKEN") do
+      nil ->
+        true
+
+      "" ->
+        true
+
+      token ->
+        is_local(conn.remote_ip) or
+          Plug.Conn.get_req_header(conn, "authorization") == ["Bearer " <> token]
+    end
   end
 
   defp is_local({127, 0, 0, _any}), do: true

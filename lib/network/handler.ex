@@ -60,15 +60,18 @@ defmodule Network.Handler do
             if node_id != nil and not Wallet.equal?(node_id, remote_id) do
               log(
                 {node_id, address, port},
-                "Expected #{Wallet.printable(node_id)} different from found #{Wallet.printable(remote_id)}"
+                "Rejecting mismatched peer identity: expected #{Wallet.printable(node_id)} got #{Wallet.printable(remote_id)}"
               )
-            end
 
-            if not Wallet.equal?(node_id, remote_id) do
-              on_nodeid(remote_id)
-            end
+              :ssl.close(socket)
+              {:stop, :normal, state}
+            else
+              if node_id == nil do
+                on_nodeid(remote_id)
+              end
 
-            enter_loop(Map.merge(state, %{socket: socket, address: address}))
+              enter_loop(Map.merge(state, %{socket: socket, address: address}))
+            end
 
           other ->
             log(
