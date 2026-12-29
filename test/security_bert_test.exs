@@ -118,7 +118,44 @@ defmodule SecurityBertTest do
     end
   end
 
-  test "BertInt.decode!/2 rejects 100 MB no-FCS streaming zstd bomb with bounded memory" do
+  test "BertInt.decode!/2 enforces tag-80 max_bytes boundary including version byte and guards (R2-F4)" do
+    payload = :erlang.term_to_binary(:binary.copy(<<0>>, 100))
+    <<131, raw::binary>> = payload
+    tag80 = <<131, 80, byte_size(raw)::32, :zlib.compress(raw)::binary>>
+
+    # declared_size == max_bytes leaves no room for ETF version byte 131
+    assert_raise ArgumentError, ~r/exceeds max size/, fn ->
+      BertInt.safe_binary_to_term!(tag80, byte_size(raw))
+    end
+
+    # declared_size + 1 == max_bytes succeeds
+    assert byte_size(BertInt.safe_binary_to_term!(tag80, byte_size(raw) + 1)) == 100
+
+    # Truncated tag-80 with invalid max_bytes raises FunctionClauseError
+    assert_raise FunctionClauseError, fn ->
+      BertInt.safe_binary_to_term!(<<131, 80, 1>>, 0)
+    end
+
+    assert_raise FunctionClauseError, fn ->
+      BertInt.safe_binary_to_term!(<<131, 80, 1>>, :bad)
+    end
+  end
+
+  test "BertInt.decode!/2 round-trips 200 KB default streaming zstd frame with max_bytes=1_000_000 (R2-F2)" do
+    data = :crypto.strong_rand_bytes(200_000)
+    etf = :erlang.term_to_binary(data)
+    cctx = :ezstd.create_compression_context(65_536)
+
+    frame =
+      :erlang.iolist_to_binary([
+        :ezstd.compress_streaming(cctx, etf),
+        :ezstd.compress_streaming_end(cctx, <<>>)
+      ])
+
+    assert BertInt.decode!(frame, 1_000_000) == data
+  end
+
+  test "BertInt.decode!/2 rejects no-FCS streaming zstd bombs (incl. wlog=26 under 64 MiB default) without enif_alloc spikes (R2-F1, R2-F3)" do
     cctx = :ezstd.create_compression_context(65_536)
     zero_chunk = :binary.copy(<<0>>, 5_000_000)
     parts = for _ <- 1..19, do: :ezstd.compress_streaming(cctx, zero_chunk)
@@ -130,9 +167,11 @@ defmodule SecurityBertTest do
 
     parent = self()
 
+    # 1. Default streaming bomb (wlog=21) hits streaming byte cap at max_bytes=1_000_000
     spawn_link(fn ->
       :erlang.garbage_collect()
       before_bin = :erlang.memory(:binary)
+      before_sys = :erlang.memory(:system)
 
       err =
         try do
@@ -142,43 +181,75 @@ defmodule SecurityBertTest do
           e in ArgumentError -> e
         end
 
-      :erlang.garbage_collect()
-      after_bin = :erlang.memory(:binary)
-      send(parent, {:bomb_result, err, after_bin - before_bin})
+      # Measure BEFORE GC so transient spikes are not masked
+      delta_bin = :erlang.memory(:binary) - before_bin
+      delta_sys = :erlang.memory(:system) - before_sys
+      send(parent, {:bomb_result, err, delta_bin, delta_sys})
     end)
 
-    assert_receive {:bomb_result, %ArgumentError{message: msg}, delta}, 5_000
-    assert msg =~ "exceeds max size" or msg =~ "zstd decompression failed"
-    assert delta < 2_000_000
+    assert_receive {:bomb_result, %ArgumentError{message: msg}, delta_bin, delta_sys}, 5_000
+    assert msg =~ "exceeds max size"
+    assert delta_bin < 4_000_000
+    assert delta_sys < 16_000_000
 
-    # Also test a no-FCS bomb with small window (windowLog=18) hitting the streaming byte cap
-    cctx2 = :ezstd.create_compression_context(65_536)
-    :ok = :ezstd.set_compression_parameter(cctx2, :zstd_c_window_log, 18)
-    parts2 = for _ <- 1..19, do: :ezstd.compress_streaming(cctx2, zero_chunk)
-    tail2 = :ezstd.compress_streaming_end(cctx2, zero_chunk)
-    small_win_bomb = :erlang.iolist_to_binary(parts2 ++ [tail2])
-
-    parent2 = self()
+    # 2. wlog=26 (64 MiB window) no-FCS bomb under DEFAULT 64 MiB max_bytes must be rejected before allocating DCtx
+    cctx26 = :ezstd.create_compression_context(65_536)
+    :ok = :ezstd.set_compression_parameter(cctx26, :zstd_c_window_log, 26)
+    parts26 = for _ <- 1..14, do: :ezstd.compress_streaming(cctx26, zero_chunk)
+    tail26 = :ezstd.compress_streaming_end(cctx26, zero_chunk)
+    bomb26 = :erlang.iolist_to_binary(parts26 ++ [tail26])
 
     spawn_link(fn ->
       :erlang.garbage_collect()
-      before_bin = :erlang.memory(:binary)
+      before_sys = :erlang.memory(:system)
+      before_tot = :erlang.memory(:total)
 
       err =
         try do
-          BertInt.decode!(small_win_bomb, 1_000_000)
+          BertInt.decode!(bomb26)
           :unexpected_ok
         rescue
           e in ArgumentError -> e
         end
 
-      peak_delta = :erlang.memory(:binary) - before_bin
-      send(parent2, {:bomb2_result, err, peak_delta})
+      delta_sys = :erlang.memory(:system) - before_sys
+      delta_tot = :erlang.memory(:total) - before_tot
+      send(parent, {:bomb26_result, err, delta_sys, delta_tot})
     end)
 
-    assert_receive {:bomb2_result, %ArgumentError{message: msg2}, peak_delta}, 5_000
-    assert msg2 =~ "exceeds max size"
-    assert peak_delta < 4_000_000
+    assert_receive {:bomb26_result, %ArgumentError{message: msg26}, delta_sys26, delta_tot26},
+                   5_000
+
+    assert msg26 =~ "window size"
+    assert delta_sys26 < 4_000_000
+    assert delta_tot26 < 4_000_000
+
+    # 3. Tiny 2-block no-FCS wlog=26 frame decoding to ~100 bytes must not allocate 64 MiB DCtx
+    tiny_etf = :erlang.term_to_binary(:binary.copy(<<1>>, 100))
+    # fhd=0 (no FCS, single_segment=0), window_desc=0x80 (exponent=16 -> wlog=26), raw last block
+    tiny_wlog26 =
+      <<40, 181, 47, 253, 0, 0x80, Bitwise.bor(1, Bitwise.bsl(byte_size(tiny_etf), 3))::little-24,
+        tiny_etf::binary>>
+
+    spawn_link(fn ->
+      :erlang.garbage_collect()
+      before_sys = :erlang.memory(:system)
+
+      err =
+        try do
+          BertInt.decode!(tiny_wlog26)
+          :unexpected_ok
+        rescue
+          e in ArgumentError -> e
+        end
+
+      delta_sys = :erlang.memory(:system) - before_sys
+      send(parent, {:tiny26_result, err, delta_sys})
+    end)
+
+    assert_receive {:tiny26_result, %ArgumentError{message: tiny_msg}, tiny_sys}, 5_000
+    assert tiny_msg =~ "window size"
+    assert tiny_sys < 4_000_000
   end
 
   test "BertInt.decode!/2 rejects truncated, unclosed, trailing, and multi-frame zstd" do
