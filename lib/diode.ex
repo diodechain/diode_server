@@ -111,14 +111,6 @@ defmodule Diode do
     end
   end
 
-  def stop_client_network() do
-    Plug.Cowboy.shutdown(Network.RpcHttp.HTTP)
-
-    if NodeAgent.available?() do
-      Supervisor.terminate_child(Diode.Supervisor, NodeAgent)
-    end
-  end
-
   defp set_chaindefinition() do
     def =
       cond do
@@ -257,10 +249,6 @@ defmodule Diode do
 
   def wallet() do
     miner()
-  end
-
-  def address() do
-    wallet() |> Wallet.address!()
   end
 
   def syncing?() do

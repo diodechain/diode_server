@@ -10,10 +10,6 @@ defmodule Secp256k1 do
   @type public_key :: compressed_public_key() | full_public_key()
   @type signature :: <<_::520>>
 
-  @cut 0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFF
-  @full 0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFE_BAAEDCE6_AF48A03B_BFD25E8C_D0364141
-  @half 0x7FFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFF_5D576E73_57A4501D_DFE92F46_681B20A0
-
   @doc "Returns {PublicKey, PrivKeyOut}"
   @spec generate() :: {public_key(), private_key()}
   def generate() do
@@ -53,12 +49,6 @@ defmodule Secp256k1 do
 
   def der_encode_private(private, public) do
     :public_key.der_encode(:ECPrivateKey, erl_encode_private(private, public))
-  end
-
-  def pem_encode_private(private, public) do
-    :public_key.pem_encode([
-      {:ECPrivateKey, der_encode_private(private, public), :not_encrypted}
-    ])
   end
 
   require Record
@@ -155,30 +145,6 @@ defmodule Secp256k1 do
   def bitcoin_to_rlp(<<rec, r::big-unsigned-size(256), s::big-unsigned-size(256)>>, chain_id) do
     # EIP-155
     [chain_id * 2 + rec + 35, r, s]
-  end
-
-  @doc "Converts X.509 signature to bitcoin style signature"
-  def signature_x509_to_bitcoin(signature) do
-    {_, r, s} = :public_key.der_decode(:"ECDSA-Sig-Value", signature)
-
-    # Important! This we only accept normalized signatures ever!
-    s = normalize(s)
-
-    # Garbage currently
-    rec = 27
-
-    # https://github.com/bitcoin/bitcoin/blob/master/src/key.cpp:252
-    # vchSig[0] = 27 + rec + (fCompressed ? 4 : 0);
-
-    <<rec, r::big-unsigned-size(256), s::big-unsigned-size(256)>>
-  end
-
-  defp normalize(n) do
-    if n > @half do
-      rem(@cut - n + @full, @cut)
-    else
-      n
-    end
   end
 
   def signature_bitcoin_to_x509(<<_, r::big-unsigned-size(256), s::big-unsigned-size(256)>>) do

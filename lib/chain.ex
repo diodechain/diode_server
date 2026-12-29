@@ -125,18 +125,6 @@ defmodule Chain do
     15
   end
 
-  def set_peak(%Chain.Block{} = block) do
-    call(
-      fn state, _from ->
-        ChainSql.put_peak(block)
-        ets_prefetch()
-        block = ChainSql.peak_block()
-        {:reply, :ok, %{state | peak_hash: Block.hash(block), peak_num: Block.number(block)}}
-      end,
-      :infinity
-    )
-  end
-
   def epoch() do
     case :persistent_term.get(:epoch, nil) do
       nil -> with_peak(&Block.epoch/1)
