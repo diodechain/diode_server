@@ -140,17 +140,130 @@ namespace std {
 
 uint256_t hash(bin_t &input);
 
+// Inline SSO key up to 32 bytes (covers 20B addresses and 32B storage slots
+// with zero per-key heap allocations). Falls back to heap bin_t only for len > 32.
+class SmallKey {
+public:
+    static constexpr size_t kInlineCap = 32;
+
+    SmallKey() : len_(0), heap_(nullptr) {}
+
+    SmallKey(const uint8_t *src, size_t len) : len_(0), heap_(nullptr) {
+        assign(src, len);
+    }
+
+    SmallKey(const bin_t &b) : len_(0), heap_(nullptr) {
+        assign(b.data(), b.size());
+    }
+
+    SmallKey(const SmallKey &other) : len_(other.len_), heap_(nullptr) {
+        if (other.heap_) {
+            heap_ = std::make_unique<bin_t>(*other.heap_);
+        } else if (len_ > 0) {
+            std::memcpy(inline_, other.inline_, len_);
+        }
+    }
+
+    SmallKey(SmallKey &&other) noexcept : len_(other.len_), heap_(std::move(other.heap_)) {
+        if (!heap_ && len_ > 0) {
+            std::memcpy(inline_, other.inline_, len_);
+        }
+        other.len_ = 0;
+    }
+
+    SmallKey &operator=(const SmallKey &other) {
+        if (this != &other) {
+            if (other.heap_) {
+                heap_ = std::make_unique<bin_t>(*other.heap_);
+                len_ = 0;
+            } else {
+                heap_.reset();
+                len_ = other.len_;
+                if (len_ > 0) {
+                    std::memcpy(inline_, other.inline_, len_);
+                }
+            }
+        }
+        return *this;
+    }
+
+    SmallKey &operator=(SmallKey &&other) noexcept {
+        if (this != &other) {
+            heap_ = std::move(other.heap_);
+            len_ = other.len_;
+            if (!heap_ && len_ > 0) {
+                std::memcpy(inline_, other.inline_, len_);
+            }
+            other.len_ = 0;
+        }
+        return *this;
+    }
+
+    SmallKey &operator=(const bin_t &b) {
+        assign(b.data(), b.size());
+        return *this;
+    }
+
+    void assign(const uint8_t *src, size_t len) {
+        if (len <= kInlineCap) {
+            heap_.reset();
+            len_ = static_cast<uint8_t>(len);
+            if (len > 0) {
+                std::memcpy(inline_, src, len);
+            }
+        } else {
+            len_ = 0;
+            heap_ = std::make_unique<bin_t>(src, src + len);
+        }
+    }
+
+    uint8_t *data() { return heap_ ? heap_->data() : inline_; }
+    const uint8_t *data() const { return heap_ ? heap_->data() : inline_; }
+    size_t size() const { return heap_ ? heap_->size() : static_cast<size_t>(len_); }
+    bool empty() const { return size() == 0; }
+
+    int compare(const uint8_t *rhs, size_t rhs_len) const {
+        size_t l = size();
+        size_t n = l < rhs_len ? l : rhs_len;
+        int c = n > 0 ? std::memcmp(data(), rhs, n) : 0;
+        if (c != 0) return c;
+        if (l < rhs_len) return -1;
+        if (l > rhs_len) return 1;
+        return 0;
+    }
+
+    bool operator==(const SmallKey &o) const { return compare(o.data(), o.size()) == 0; }
+    bool operator!=(const SmallKey &o) const { return !(*this == o); }
+    bool operator>(const SmallKey &o) const { return compare(o.data(), o.size()) > 0; }
+    bool operator<(const SmallKey &o) const { return compare(o.data(), o.size()) < 0; }
+
+    bool operator==(const bin_t &o) const { return compare(o.data(), o.size()) == 0; }
+    bool operator!=(const bin_t &o) const { return !(*this == o); }
+    bool operator>(const bin_t &o) const { return compare(o.data(), o.size()) > 0; }
+    bool operator<(const bin_t &o) const { return compare(o.data(), o.size()) < 0; }
+
+    operator bin_t() const {
+        const uint8_t *d = data();
+        return bin_t(d, d + size());
+    }
+
+private:
+    uint8_t inline_[kInlineCap];
+    uint8_t len_;
+    std::unique_ptr<bin_t> heap_;
+};
+
 class pair_t {
 public:
     pair_t() = default;
     pair_t(bin_t &key, uint256_t &value, uint256_t &key_hash) : key(key), value(value), key_hash(key_hash) { }
-    pair_t(bin_t &_key, uint256_t &value) : key(_key), value(value), key_hash(hash(key)) { }
-    pair_t(bin_t &_key) : key(_key), value(), key_hash(hash(key)) { }
-    pair_t(bin_t &&_key) : key(_key), value(), key_hash(hash(key)) { }
+    pair_t(bin_t &_key, uint256_t &value) : key(_key), value(value), key_hash(hash(_key)) { }
+    pair_t(bin_t &_key) : key(_key), value(), key_hash(hash(_key)) { }
+    pair_t(bin_t &&_key) : key(_key), value(), key_hash(hash(_key)) { }
     pair_t(Tree& /*tree*/) : key(), value(), key_hash() { }
     pair_t(const pair_t &other) = default;
     pair_t& operator=(const pair_t &other) = default;
-    bin_t key;
+    SmallKey key;
     uint256_t value;
     uint256_t key_hash;
 };
@@ -253,7 +366,7 @@ struct Item {
     ItemId left_id;
     ItemId right_id;
 
-    explicit Item(Tree &tree);
+    explicit Item(Tree &tree, bool with_bucket = true);
     ~Item();
 
     Item(const Item &other) = delete;
@@ -293,6 +406,7 @@ public:
         insert_item(key, null_value);
     }
     pair_t* get_item(bin_t &&key);
+    pair_t* get_item(const bin_t &key);
     pair_t* get_item(pair_t &key);
     proof_t get_proofs(bin_t &key);
     uint256_t root_hash();

@@ -285,25 +285,47 @@ static void release_entry_storage(AccountEntry &entry);
 static merkletree *materialize_storage(AccountEntry &entry);
 static bool storage_root_hash_for_entry(ErlNifEnv *env, const AccountEntry &entry,
         uint256_t &out, size_t progress_base);
-static ERL_NIF_TERM account_entry_to_term(ErlNifEnv *env, AccountEntry &entry);
+static ERL_NIF_TERM account_entry_to_term(ErlNifEnv *env, const AccountEntry &entry);
+
+struct OverlayEntry {
+    bool deleted = false;
+    AccountEntry entry;
+};
+
+struct BaseAccounts {
+    std::unordered_map<uint160_t, AccountEntry> map;
+
+    ~BaseAccounts() {
+        for (auto &kv : map) {
+            release_entry_storage(kv.second);
+        }
+    }
+};
 
 class SharedAccountMap {
 public:
     ErlNifMutex *mtx;
     bool frozen;
     merkletree *state_trie;
-    std::unordered_map<uint160_t, AccountEntry> accounts;
+    // Immutable snapshot shared across clones (O(1) refcount bump on fork).
+    std::shared_ptr<const BaseAccounts> base;
+    // Per-map writable delta overlay (only touched/deleted accounts since fork).
+    std::unordered_map<uint160_t, OverlayEntry> overlay;
+    size_t logical_size;
 
-    SharedAccountMap() : frozen(false), state_trie(nullptr) {
+    SharedAccountMap() : frozen(false), state_trie(nullptr), base(nullptr), logical_size(0) {
         mtx = enif_mutex_create((char*)"accountmap_mutex");
         // alloc_merkletree_resource starts at refcount 1 — that ref is map-owned.
         state_trie = alloc_merkletree_resource();
     }
 
     ~SharedAccountMap() {
-        for (auto &entry : accounts) {
-            release_entry_storage(entry.second);
+        for (auto &kv : overlay) {
+            if (!kv.second.deleted) {
+                release_entry_storage(kv.second.entry);
+            }
         }
+        base.reset();
         if (state_trie != nullptr) {
             release_storage_from_map(state_trie);
             state_trie = nullptr;
@@ -316,7 +338,27 @@ struct accountmap {
     SharedAccountMap *shared;
 };
 
+static const AccountEntry *find_account_ro(const SharedAccountMap *shared, const uint160_t &addr);
 static AccountEntry &ensure_account_entry(SharedAccountMap *shared, const uint160_t &addr);
+static bool delete_account_entry(SharedAccountMap *shared, const uint160_t &addr);
+static void promote_overlay_to_base(SharedAccountMap *shared);
+
+template <typename Fn>
+static void for_each_account_ro(const SharedAccountMap *shared, Fn &&fn)
+{
+    for (const auto &kv : shared->overlay) {
+        if (!kv.second.deleted) {
+            fn(kv.first, kv.second.entry);
+        }
+    }
+    if (shared->base) {
+        for (const auto &kv : shared->base->map) {
+            if (shared->overlay.find(kv.first) == shared->overlay.end()) {
+                fn(kv.first, kv.second);
+            }
+        }
+    }
+}
 
 class AccountMapLock {
     ErlNifMutex *mtx;
@@ -414,7 +456,9 @@ static merkletree *clone_merkletree_locked(merkletree *mt)
 static SharedAccountMap *fork_shared_accountmap(ErlNifEnv *env, SharedAccountMap *src)
 {
     SharedAccountMap *new_shared = new SharedAccountMap();
-    new_shared->accounts = src->accounts;
+    new_shared->base = src->base;
+    new_shared->overlay = src->overlay;
+    new_shared->logical_size = src->logical_size;
     release_storage_from_map(new_shared->state_trie);
     {
         merkletree *st = clone_merkletree_locked(src->state_trie);
@@ -423,15 +467,17 @@ static SharedAccountMap *fork_shared_accountmap(ErlNifEnv *env, SharedAccountMap
         enif_release_resource(st);
     }
 
+    // Only clone live storage wrappers for entries in the small delta overlay;
+    // base entries stay immutable and are cloned lazily when written.
     std::unordered_map<merkletree*, merkletree*> storage_clones;
     size_t i = 0;
-    for (auto &entry : new_shared->accounts) {
+    for (auto &kv : new_shared->overlay) {
         i++;
-        if (entry.second.compact_storage) {
+        if (kv.second.deleted || kv.second.entry.compact_storage) {
             nif_loop_progress(env, i);
             continue;
         }
-        merkletree *orig = entry.second.storage;
+        merkletree *orig = kv.second.entry.storage;
         if (orig == nullptr) {
             continue;
         }
@@ -441,7 +487,7 @@ static SharedAccountMap *fork_shared_accountmap(ErlNifEnv *env, SharedAccountMap
             it = storage_clones.insert({orig, storage_clone}).first;
         }
         enif_keep_resource(it->second);
-        entry.second.storage = it->second;
+        kv.second.entry.storage = it->second;
         nif_loop_progress(env, i);
     }
     for (auto &kv : storage_clones) {
@@ -874,14 +920,16 @@ account_map_lock(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 
     {
         AccountMapLock lock(am);
-        // Map-level freeze only: get no longer exports live storage resources.
+        // Move overlay into immutable base on first lock (O(1) pointer move) so
+        // subsequent clones share all accounts with zero hash-node or wrapper copies.
+        promote_overlay_to_base(am->shared);
         am->shared->frozen = true;
     }
 
     return argv[0];
 }
 
-static ERL_NIF_TERM account_entry_to_term(ErlNifEnv *env, AccountEntry &entry)
+static ERL_NIF_TERM account_entry_to_term(ErlNifEnv *env, const AccountEntry &entry)
 {
     uint256_t storage_root;
     // Prefer hash without materializing compact slots into a live trie.
@@ -1055,13 +1103,12 @@ account_map_get(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     if (!get_address(env, argv[1], addr)) return enif_make_badarg(env);
 
     AccountMapLock lock(am);
-    auto it = am->shared->accounts.find(addr);
-    if (it == am->shared->accounts.end()) {
+    const AccountEntry *entry = find_account_ro(am->shared, addr);
+    if (entry == nullptr) {
         return make_atom(env, "undefined");
     }
 
-    AccountEntry &entry = it->second;
-    return account_entry_to_term(env, entry);
+    return account_entry_to_term(env, *entry);
 }
 
 static ERL_NIF_TERM
@@ -1116,28 +1163,17 @@ account_map_put(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         return argv[0];
     }
 
-    auto it = am->shared->accounts.find(addr);
-    if (it != am->shared->accounts.end()) {
-        release_entry_storage(it->second);
-        keep_storage_in_map(storage);
-        if (allocated) enif_release_resource(storage);
-        it->second.nonce = (uint64_t)nonce;
-        it->second.balance = balance;
-        it->second.storage = storage;
-        it->second.code = code;
-    } else {
-        keep_storage_in_map(storage);
-        if (allocated) enif_release_resource(storage);
-        AccountEntry entry;
-        entry.nonce = (uint64_t)nonce;
-        entry.balance = balance;
-        entry.storage = storage;
-        entry.code = code;
-        am->shared->accounts[addr] = std::move(entry);
-    }
+    AccountEntry &target = ensure_account_entry(am->shared, addr);
+    release_entry_storage(target);
+    keep_storage_in_map(storage);
+    if (allocated) enif_release_resource(storage);
+    target.nonce = (uint64_t)nonce;
+    target.balance = balance;
+    target.storage = storage;
+    target.code = code;
 
     AccountHashCtx hash_ctx;
-    update_state_trie_for_entry(am->shared, addr, am->shared->accounts[addr], hash_ctx);
+    update_state_trie_for_entry(am->shared, addr, target, hash_ctx);
     return argv[0];
 }
 
@@ -1154,10 +1190,7 @@ account_map_delete(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     AccountMapLock lock(am);
     if (!make_writeable_accountmap(am)) return enif_make_badarg(env);
 
-    auto it = am->shared->accounts.find(addr);
-    if (it != am->shared->accounts.end()) {
-        release_entry_storage(it->second);
-        am->shared->accounts.erase(it);
+    if (delete_account_entry(am->shared, addr)) {
         remove_state_trie_entry(am->shared, addr);
     }
     return argv[0];
@@ -1184,7 +1217,7 @@ account_map_size(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     if (!enif_get_resource(env, argv[0], accountmap_type, (void **)&am)) return enif_make_badarg(env);
 
     AccountMapLock lock(am);
-    return enif_make_uint(env, (unsigned)am->shared->accounts.size());
+    return enif_make_uint(env, (unsigned)am->shared->logical_size);
 }
 
 static ERL_NIF_TERM
@@ -1197,14 +1230,14 @@ account_map_to_list(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     AccountMapLock lock(am);
     ERL_NIF_TERM list = enif_make_list(env, 0);
     size_t i = 0;
-    for (auto &entry : am->shared->accounts) {
+    for_each_account_ro(am->shared, [&](const uint160_t &addr_key, const AccountEntry &entry) {
         i++;
-        ERL_NIF_TERM addr = make_binary(env, (uint8_t*)entry.first.value, 20);
-        ERL_NIF_TERM account = account_entry_to_term(env, entry.second);
+        ERL_NIF_TERM addr = make_binary(env, (uint8_t*)addr_key.value, 20);
+        ERL_NIF_TERM account = account_entry_to_term(env, entry);
         ERL_NIF_TERM pair = enif_make_tuple2(env, addr, account);
         list = enif_make_list_cell(env, pair, list);
         nif_loop_progress(env, i);
-    }
+    });
     return list;
 }
 
@@ -1491,17 +1524,17 @@ account_map_difference_full(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         size_t i = 0;
         for (auto &addr : keys) {
             i++;
-            auto it_a = am_a->shared->accounts.find(addr);
-            auto it_b = am_b->shared->accounts.find(addr);
-            bool in_a = it_a != am_a->shared->accounts.end();
-            bool in_b = it_b != am_b->shared->accounts.end();
+            const AccountEntry *ent_a = find_account_ro(am_a->shared, addr);
+            const AccountEntry *ent_b = find_account_ro(am_b->shared, addr);
+            bool in_a = ent_a != nullptr;
+            bool in_b = ent_b != nullptr;
 
             if (!in_a && !in_b) {
                 nif_loop_progress(env, i);
                 continue;
             }
 
-            if (in_a && in_b && entries_equal(env, it_a->second, it_b->second, i)) {
+            if (in_a && in_b && entries_equal(env, *ent_a, *ent_b, i)) {
                 nif_loop_progress(env, i);
                 continue;
             }
@@ -1509,10 +1542,10 @@ account_map_difference_full(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
             DiffItem item;
             item.addr = addr;
             if (in_a) {
-                snapshot_side(it_a->second, item.a);
+                snapshot_side(*ent_a, item.a);
             }
             if (in_b) {
-                snapshot_side(it_b->second, item.b);
+                snapshot_side(*ent_b, item.b);
             }
             diffs.push_back(std::move(item));
             nif_loop_progress(env, i);
@@ -1624,18 +1657,105 @@ static ERL_NIF_TERM make_apply_error(ErlNifEnv *env, const char *reason)
     return enif_make_tuple2(env, make_atom(env, "error"), make_atom(env, reason));
 }
 
+static const AccountEntry *find_account_ro(const SharedAccountMap *shared, const uint160_t &addr)
+{
+    auto ov = shared->overlay.find(addr);
+    if (ov != shared->overlay.end()) {
+        return ov->second.deleted ? nullptr : &ov->second.entry;
+    }
+    if (shared->base) {
+        auto bi = shared->base->map.find(addr);
+        if (bi != shared->base->map.end()) {
+            return &bi->second;
+        }
+    }
+    return nullptr;
+}
+
 static AccountEntry &ensure_account_entry(SharedAccountMap *shared, const uint160_t &addr)
 {
-    auto it = shared->accounts.find(addr);
-    if (it == shared->accounts.end()) {
-        AccountEntry entry;
-        entry.storage = alloc_merkletree_resource();
-        keep_storage_in_map(entry.storage);
-        enif_release_resource(entry.storage);
-        shared->accounts[addr] = std::move(entry);
-        return shared->accounts[addr];
+    auto ov = shared->overlay.find(addr);
+    if (ov != shared->overlay.end()) {
+        if (ov->second.deleted) {
+            ov->second.deleted = false;
+            ov->second.entry = AccountEntry();
+            ov->second.entry.storage = alloc_merkletree_resource();
+            keep_storage_in_map(ov->second.entry.storage);
+            enif_release_resource(ov->second.entry.storage);
+            shared->logical_size++;
+        }
+        return ov->second.entry;
     }
-    return it->second;
+
+    if (shared->base) {
+        auto bi = shared->base->map.find(addr);
+        if (bi != shared->base->map.end()) {
+            OverlayEntry oe;
+            oe.deleted = false;
+            oe.entry = bi->second;
+            if (oe.entry.storage != nullptr && !oe.entry.compact_storage) {
+                // Fork live wrapper so parent/sibling base stays untouched on write.
+                merkletree *cloned = clone_merkletree_locked(oe.entry.storage);
+                enif_keep_resource(cloned);
+                enif_release_resource(cloned);
+                oe.entry.storage = cloned;
+            }
+            auto inserted = shared->overlay.emplace(addr, std::move(oe)).first;
+            return inserted->second.entry;
+        }
+    }
+
+    OverlayEntry oe;
+    oe.deleted = false;
+    oe.entry.storage = alloc_merkletree_resource();
+    keep_storage_in_map(oe.entry.storage);
+    enif_release_resource(oe.entry.storage);
+    auto inserted = shared->overlay.emplace(addr, std::move(oe)).first;
+    shared->logical_size++;
+    return inserted->second.entry;
+}
+
+static bool delete_account_entry(SharedAccountMap *shared, const uint160_t &addr)
+{
+    bool in_base = shared->base && (shared->base->map.find(addr) != shared->base->map.end());
+    auto ov = shared->overlay.find(addr);
+    if (ov != shared->overlay.end()) {
+        if (ov->second.deleted) {
+            return false;
+        }
+        release_entry_storage(ov->second.entry);
+        shared->logical_size--;
+        if (in_base) {
+            ov->second.deleted = true;
+        } else {
+            shared->overlay.erase(ov);
+        }
+        return true;
+    }
+    if (in_base) {
+        OverlayEntry oe;
+        oe.deleted = true;
+        shared->overlay.emplace(addr, std::move(oe));
+        shared->logical_size--;
+        return true;
+    }
+    return false;
+}
+
+static void promote_overlay_to_base(SharedAccountMap *shared)
+{
+    if (!shared->base && !shared->overlay.empty()) {
+        auto new_base = std::make_shared<BaseAccounts>();
+        new_base->map.reserve(shared->overlay.size());
+        for (auto &kv : shared->overlay) {
+            if (!kv.second.deleted) {
+                new_base->map.emplace(kv.first, std::move(kv.second.entry));
+            }
+        }
+        shared->overlay.clear();
+        shared->logical_size = new_base->map.size();
+        shared->base = std::move(new_base);
+    }
 }
 
 static bool apply_field_delta(ErlNifEnv *env, AccountEntry &entry, const char *field,
@@ -1852,18 +1972,52 @@ account_map_storage_put_map(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     return argv[0];
 }
 
+static merkletree *storage_for_read(SharedAccountMap *shared, const uint160_t &addr,
+        Tree &temp_tree, bool &use_temp)
+{
+    use_temp = false;
+    const AccountEntry *ro = find_account_ro(shared, addr);
+    if (ro == nullptr) {
+        return nullptr;
+    }
+    if (ro->storage != nullptr) {
+        return ro->storage;
+    }
+    if (!ro->compact_storage || ro->compact_storage->slots.empty()) {
+        return empty_storage_tree;
+    }
+    if (!shared->frozen) {
+        AccountEntry &rw = ensure_account_entry(shared, addr);
+        return materialize_storage(rw);
+    }
+    for (const auto &slot : ro->compact_storage->slots) {
+        bin_t k = slot.key;
+        uint256_t v = slot.value;
+        temp_tree.insert_item(k, v);
+    }
+    use_temp = true;
+    return nullptr;
+}
+
 static ERL_NIF_TERM
 account_map_storage_get_helper(ErlNifEnv *env, accountmap *am, const uint160_t &addr,
         const ErlNifBinary &key_binary)
 {
-    auto it = am->shared->accounts.find(addr);
-    if (it == am->shared->accounts.end()) {
+    Tree temp;
+    bool use_temp = false;
+    merkletree *mt = storage_for_read(am->shared, addr, temp, use_temp);
+    if (mt == nullptr && !use_temp) {
         return make_atom(env, "nil");
     }
 
-    merkletree *mt = materialize_storage(it->second);
     bin_t key(key_binary.data, key_binary.data + key_binary.size);
-    uint256_t value = read_storage_slot(mt, key);
+    uint256_t value;
+    if (use_temp) {
+        pair_t *pair = temp.get_item(std::move(key));
+        value = pair == nullptr ? uint256_t() : pair->value;
+    } else {
+        value = read_storage_slot(mt, key);
+    }
     if (value.is_null()) {
         return make_atom(env, "nil");
     }
@@ -1874,17 +2028,20 @@ static ERL_NIF_TERM
 account_map_storage_get_range_helper(ErlNifEnv *env, accountmap *am, const uint160_t &addr,
         const ErlNifBinary &key_binary, unsigned count)
 {
-    auto it = am->shared->accounts.find(addr);
-    if (it == am->shared->accounts.end()) {
+    Tree temp;
+    bool use_temp = false;
+    merkletree *mt = storage_for_read(am->shared, addr, temp, use_temp);
+    if (mt == nullptr && !use_temp) {
         return enif_make_list(env, 0);
     }
 
-    merkletree *mt = materialize_storage(it->second);
     bin_t key(key_binary.data, key_binary.data + key_binary.size);
 
     std::vector<RangeEntry> entries(count);
     size_t n;
-    {
+    if (use_temp) {
+        n = get_range_entries(temp, key, count, entries.data());
+    } else {
         Lock tree_lock(mt);
         n = get_range_entries(mt->shared_state->tree, key, count, entries.data());
     }
@@ -1903,24 +2060,28 @@ account_map_storage_get_range_helper(ErlNifEnv *env, accountmap *am, const uint1
 static ERL_NIF_TERM
 account_map_storage_to_list_helper(ErlNifEnv *env, accountmap *am, const uint160_t &addr)
 {
-    auto it = am->shared->accounts.find(addr);
-    if (it == am->shared->accounts.end()) {
+    Tree temp;
+    bool use_temp = false;
+    merkletree *mt = storage_for_read(am->shared, addr, temp, use_temp);
+    if (mt == nullptr && !use_temp) {
         return enif_make_list(env, 0);
     }
 
-    merkletree *mt = materialize_storage(it->second);
     ERL_NIF_TERM list = enif_make_list(env, 0);
     size_t i = 0;
-    {
+    auto visit = [&](pair_t &pair) {
+        i++;
+        ERL_NIF_TERM key_term = make_binary(env, pair.key.data(), pair.key.size());
+        ERL_NIF_TERM value_term = make_binary(env, pair.value.data(), 32);
+        ERL_NIF_TERM tuple = enif_make_tuple2(env, key_term, value_term);
+        list = enif_make_list_cell(env, tuple, list);
+        nif_loop_progress(env, i);
+    };
+    if (use_temp) {
+        temp.each(visit);
+    } else {
         Lock tree_lock(mt);
-        mt->shared_state->tree.each([&](pair_t &pair) {
-            i++;
-            ERL_NIF_TERM key_term = make_binary(env, pair.key.data(), pair.key.size());
-            ERL_NIF_TERM value_term = make_binary(env, pair.value.data(), 32);
-            ERL_NIF_TERM tuple = enif_make_tuple2(env, key_term, value_term);
-            list = enif_make_list_cell(env, tuple, list);
-            nif_loop_progress(env, i);
-        });
+        mt->shared_state->tree.each(visit);
     }
     return list;
 }
@@ -1928,12 +2089,15 @@ account_map_storage_to_list_helper(ErlNifEnv *env, accountmap *am, const uint160
 static ERL_NIF_TERM
 account_map_storage_size_helper(ErlNifEnv *env, accountmap *am, const uint160_t &addr)
 {
-    auto it = am->shared->accounts.find(addr);
-    if (it == am->shared->accounts.end()) {
+    Tree temp;
+    bool use_temp = false;
+    merkletree *mt = storage_for_read(am->shared, addr, temp, use_temp);
+    if (mt == nullptr && !use_temp) {
         return enif_make_uint(env, 0);
     }
-
-    merkletree *mt = materialize_storage(it->second);
+    if (use_temp) {
+        return enif_make_uint(env, (unsigned)temp.size());
+    }
     Lock tree_lock(mt);
     return enif_make_uint(env, (unsigned)mt->shared_state->tree.size());
 }
@@ -1997,13 +2161,13 @@ account_map_storage_roots(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     if (!get_address(env, argv[1], addr)) return enif_make_badarg(env);
 
     AccountMapLock lock(am);
-    auto it = am->shared->accounts.find(addr);
-    if (it == am->shared->accounts.end()) {
+    const AccountEntry *ro = find_account_ro(am->shared, addr);
+    if (ro == nullptr) {
         Lock tree_lock(empty_storage_tree);
         return make_tree_roots_blob(env, empty_storage_tree->shared_state->tree);
     }
 
-    AccountEntry &entry = it->second;
+    const AccountEntry &entry = *ro;
     if (entry.storage != nullptr) {
         Lock tree_lock(entry.storage);
         return make_tree_roots_blob(env, entry.storage->shared_state->tree);
@@ -2021,7 +2185,9 @@ account_map_storage_roots(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         size_t i = 0;
         for (auto &slot : entry.compact_storage->slots) {
             i++;
-            temp.insert_item(slot.key, slot.value);
+            bin_t k = slot.key;
+            uint256_t v = slot.value;
+            temp.insert_item(k, v);
             nif_loop_progress(env, i);
         }
         if (!entry.compact_storage->has_root) {
@@ -2031,9 +2197,8 @@ account_map_storage_roots(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         return make_tree_roots_blob(env, temp);
     }
 
-    merkletree *mt = materialize_storage(entry);
-    Lock tree_lock(mt);
-    return make_tree_roots_blob(env, mt->shared_state->tree);
+    Lock tree_lock(empty_storage_tree);
+    return make_tree_roots_blob(env, empty_storage_tree->shared_state->tree);
 }
 
 static ERL_NIF_TERM
@@ -2058,17 +2223,21 @@ account_map_proof(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     ErlNifBinary key_binary;
     if (!enif_inspect_binary(env, argv[2], &key_binary)) return enif_make_badarg(env);
 
-    merkletree *mt;
-    auto it = am->shared->accounts.find(addr);
-    if (it == am->shared->accounts.end()) {
+    Tree temp;
+    bool use_temp = false;
+    merkletree *mt = storage_for_read(am->shared, addr, temp, use_temp);
+    if (mt == nullptr && !use_temp) {
         mt = empty_storage_tree;
-    } else {
-        mt = materialize_storage(it->second);
     }
 
     bin_t key(key_binary.data, key_binary.data + key_binary.size);
-    Lock tree_lock(mt);
-    proof_t proof = mt->shared_state->tree.get_proofs(key);
+    proof_t proof;
+    if (use_temp) {
+        proof = temp.get_proofs(key);
+    } else {
+        Lock tree_lock(mt);
+        proof = mt->shared_state->tree.get_proofs(key);
+    }
     return make_proof(env, proof);
 }
 
@@ -2258,7 +2427,7 @@ static void batch_insert_state_items(merkletree *state_store, std::vector<Pendin
     }
 }
 
-static bool append_uncompacted_account(ErlNifEnv *env, accountmap *am, AccountHashCtx &hash_ctx,
+static bool append_uncompacted_account(ErlNifEnv *env, BaseAccounts &base_out, AccountHashCtx &hash_ctx,
         std::vector<PendingStateItem> &pending_state, const uint160_t &addr, AccountEntry &entry,
         const uint256_t *storage_root_override, const uint256_t *code_hash_override, size_t i)
 {
@@ -2275,7 +2444,7 @@ static bool append_uncompacted_account(ErlNifEnv *env, accountmap *am, AccountHa
     if (!hash_ctx.compute(entry, storage_root_override, code_hash_override, account_hash)) {
         return false;
     }
-    am->shared->accounts[addr] = std::move(entry);
+    base_out.map[addr] = std::move(entry);
     pending_state.push_back({addr, account_hash});
     nif_loop_progress(env, i);
     return true;
@@ -2332,7 +2501,7 @@ static bool build_compact_storage_items(ErlNifEnv *env, const AccountEntry &entr
     return true;
 }
 
-static bool make_compact_account_term(ErlNifEnv *env, AccountEntry &entry,
+static bool make_compact_account_term(ErlNifEnv *env, const AccountEntry &entry,
         size_t progress_base, ERL_NIF_TERM &out)
 {
     uint256_t storage_root;
@@ -2408,19 +2577,28 @@ account_map_compact(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     ERL_NIF_TERM result = enif_make_new_map(env);
 
     size_t i = 0;
-    for (auto &kv : am->shared->accounts) {
+    bool compact_ok = true;
+    for_each_account_ro(am->shared, [&](const uint160_t &addr_key, const AccountEntry &entry) {
+        if (!compact_ok) {
+            return;
+        }
         i++;
-        ERL_NIF_TERM addr = make_binary(env, (uint8_t *)kv.first.value, 20);
+        ERL_NIF_TERM addr = make_binary(env, (uint8_t *)addr_key.value, 20);
         ERL_NIF_TERM account;
-        if (!make_compact_account_term(env, kv.second, i * kNifTimesliceInterval, account)) {
-            return enif_make_badarg(env);
+        if (!make_compact_account_term(env, entry, i * kNifTimesliceInterval, account)) {
+            compact_ok = false;
+            return;
         }
         ERL_NIF_TERM new_map;
         if (!enif_make_map_put(env, result, addr, account, &new_map)) {
-            return enif_make_badarg(env);
+            compact_ok = false;
+            return;
         }
         result = new_map;
         nif_loop_progress(env, i);
+    });
+    if (!compact_ok) {
+        return enif_make_badarg(env);
     }
     return result;
 }
@@ -2439,7 +2617,7 @@ account_map_uncompact_state(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     size_t expected = 0;
     if (from_resource) {
         AccountMapLock lock(input_am);
-        expected = input_am->shared->accounts.size();
+        expected = input_am->shared->logical_size;
     } else if (enif_is_map(env, argv[0])) {
         if (!enif_get_map_size(env, argv[0], &expected)) {
             enif_release_resource(am);
@@ -2450,7 +2628,8 @@ account_map_uncompact_state(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         return enif_make_badarg(env);
     }
 
-    am->shared->accounts.reserve(expected);
+    auto new_base = std::make_shared<BaseAccounts>();
+    new_base->map.reserve(expected);
     std::vector<PendingStateItem> pending_state;
     pending_state.reserve(expected);
     UncompactLoopScratch scratch;
@@ -2459,13 +2638,20 @@ account_map_uncompact_state(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 
     if (from_resource) {
         AccountMapLock lock(input_am);
-        for (auto &kv : input_am->shared->accounts) {
-            i++;
-            AccountEntry entry = kv.second;
-            if (!append_uncompacted_account(env, am, scratch.hash_ctx, pending_state, kv.first, entry,
-                    nullptr, nullptr, i)) {
-                return uncompact_state_fail(env, nullptr, am);
+        bool ok = true;
+        for_each_account_ro(input_am->shared, [&](const uint160_t &addr_key, const AccountEntry &src_entry) {
+            if (!ok) {
+                return;
             }
+            i++;
+            AccountEntry entry = src_entry;
+            if (!append_uncompacted_account(env, *new_base, scratch.hash_ctx, pending_state, addr_key, entry,
+                    nullptr, nullptr, i)) {
+                ok = false;
+            }
+        });
+        if (!ok) {
+            return uncompact_state_fail(env, nullptr, am);
         }
     } else {
         ERL_NIF_TERM key, value;
@@ -2493,7 +2679,7 @@ account_map_uncompact_state(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
                 parsed.has_compact_root_hash ? &parsed.compact_root_hash : nullptr;
             const uint256_t *code_hash_override =
                 parsed.has_compact_code_hash ? &parsed.compact_code_hash : nullptr;
-            if (!append_uncompacted_account(env, am, scratch.hash_ctx, pending_state, addr,
+            if (!append_uncompacted_account(env, *new_base, scratch.hash_ctx, pending_state, addr,
                     parsed.entry, storage_root_override, code_hash_override, i)) {
                 return uncompact_state_fail(env, &iter, am);
             }
@@ -2502,6 +2688,9 @@ account_map_uncompact_state(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         }
         enif_map_iterator_destroy(env, &iter);
     }
+
+    am->shared->logical_size = new_base->map.size();
+    am->shared->base = std::move(new_base);
 
     batch_insert_state_items(am->shared->state_trie, pending_state);
 

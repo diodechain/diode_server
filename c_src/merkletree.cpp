@@ -8,7 +8,8 @@ extern "C" {
 
 void to_erl(bin_t &binary, uint256_t &value);
 void to_erl(bin_t &binary, bin_t &value);
-void to_erl(bin_t &binary, uint8_t *begin, uint8_t *end);
+void to_erl(bin_t &binary, const SmallKey &value);
+void to_erl(bin_t &binary, const uint8_t *begin, const uint8_t *end);
 
 uint256_t hash(bin_t &input) {
     uint256_t output;
@@ -90,7 +91,11 @@ void to_erl(bin_t &binary, bin_t &value) {
     to_erl(binary, value.data(), value.data() + value.size());
 }
 
-void to_erl(bin_t &binary, uint8_t *begin, uint8_t *end) {
+void to_erl(bin_t &binary, const SmallKey &value) {
+    to_erl(binary, value.data(), value.data() + value.size());
+}
+
+void to_erl(bin_t &binary, const uint8_t *begin, const uint8_t *end) {
     binary.push_back(109);
     binary.push_back(0);
     binary.push_back(0);
@@ -138,7 +143,7 @@ uint256_t signature(uint256_t &left, uint256_t &right, bin_t &binary_buffer) {
     return hash(binary_buffer);
 }
 
-void map_delete(pair_list_t &map, bin_t &key) {
+void map_delete(pair_list_t &map, const SmallKey &key) {
     for (unsigned i = 0; i < map.size(); i++) {
         if (map[i].key == key) {
             map.erase(i);
@@ -147,7 +152,7 @@ void map_delete(pair_list_t &map, bin_t &key) {
     }
 }
 
-bool map_contains(pair_list_t &map, bin_t &key) {
+bool map_contains(pair_list_t &map, const SmallKey &key) {
     for (pair_t *pair : map) {
         if (pair->key == key) {
             return true;
@@ -156,7 +161,7 @@ bool map_contains(pair_list_t &map, bin_t &key) {
     return false;
 }
 
-pair_t* map_get(pair_list_t &map, bin_t &key) {
+pair_t* map_get(pair_list_t &map, const SmallKey &key) {
     for (pair_t *pair : map) {
         if (pair->key == key) {
             return pair;
@@ -182,14 +187,14 @@ bool decide(pair_t &pair, uint8_t prefix_len) {
     return pair.key_hash.bit(prefix_len) == LEFT;
 }
 
-Item::Item(Tree &tree)
+Item::Item(Tree &tree, bool with_bucket)
     : m_tree(&tree),
-      is_leaf(true),
+      is_leaf(with_bucket),
       dirty(true),
       hash_values(nullptr),
       hash_count(0),
       prefix(),
-      leaf_bucket(new pair_list_t(tree)),
+      leaf_bucket(with_bucket ? new pair_list_t(tree) : nullptr),
       left_id(kItemNull),
       right_id(kItemNull) { }
 
@@ -481,7 +486,13 @@ proof_t Tree::get_proofs(bin_t& key) {
 }
 
 pair_t* Tree::get_item(bin_t &&key) {
-    pair_t pair(key);
+    pair_t pair(std::move(key));
+    return get_item(pair);
+}
+
+pair_t* Tree::get_item(const bin_t &key) {
+    bin_t copy = key;
+    pair_t pair(std::move(copy));
     return get_item(pair);
 }
 

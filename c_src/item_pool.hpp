@@ -66,7 +66,7 @@ private:
 
     void ensure_slot(ItemId id);
 
-    ItemId alloc_leaf_nolock(Tree &tree);
+    ItemId alloc_leaf_nolock(Tree &tree, bool with_bucket = true);
     void incr_ref_nolock(ItemId id);
 };
 

@@ -72,7 +72,7 @@ void ItemPool::decr_ref(ItemId id) {
     free_list.push_back(id);
 }
 
-ItemId ItemPool::alloc_leaf_nolock(Tree &tree) {
+ItemId ItemPool::alloc_leaf_nolock(Tree &tree, bool with_bucket) {
     ItemId id;
     if (!free_list.empty()) {
         id = free_list.back();
@@ -83,7 +83,7 @@ ItemId ItemPool::alloc_leaf_nolock(Tree &tree) {
         nodes.emplace_back();
         refcnt.push_back(0);
     }
-    nodes[id] = std::unique_ptr<Item>(new Item(tree));
+    nodes[id] = std::unique_ptr<Item>(new Item(tree, with_bucket));
     refcnt[id] = 0;
     return id;
 }
@@ -113,18 +113,14 @@ ItemId ItemPool::clone_for_fork(ItemId id, Tree &tree) {
     std::lock_guard<std::recursive_mutex> lock(mtx);
     const Item *src = nodes[id].get();
     assert(src);
-    ItemId nid = alloc_leaf_nolock(tree);
+    // Avoid allocating/deleting a dummy pair_list_t for internal nodes, and do not
+    // clone hash_values since dst->dirty = true invalidates them immediately.
+    ItemId nid = alloc_leaf_nolock(tree, false);
     Item *dst = nodes[nid].get();
-    delete dst->leaf_bucket;
-    dst->leaf_bucket = nullptr;
     dst->is_leaf = src->is_leaf;
     dst->dirty = true;
     dst->hash_count = src->hash_count;
     dst->prefix = src->prefix;
-    if (src->hash_values) {
-        dst->hash_values = new uint256_t[LEAF_SIZE];
-        std::memcpy(dst->hash_values, src->hash_values, LEAF_SIZE * sizeof(uint256_t));
-    }
     if (src->leaf_bucket) {
         dst->leaf_bucket = clone_pair_list(src->leaf_bucket, tree);
     }
