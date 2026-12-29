@@ -17,13 +17,18 @@ defmodule Model.SyncSql do
   @max_vacuum_pages 100_000
   @sync_zstd_level 1
   @async_index_rowid_threshold 100_000
+  @index_db_timeout_ms 3_600_000
+  @index_retry_ms 5_000
+  @index_wait_poll_ms 100
 
   defstruct queue: %{},
             worker: nil,
             cache: %{},
             cache_order: :queue.new(),
             cache_size: 0,
-            indexes_ready: true
+            indexes_ready: true,
+            index_builder: nil,
+            index_retry: nil
 
   defp query!(sql, params) do
     Sql.query!(__MODULE__, sql, bind: params)
@@ -58,8 +63,15 @@ defmodule Model.SyncSql do
     # OOMs/hangs BEAM). Invalid wire blocks are rejected on insert, skipped on
     # resolve, and can be purged on demand in bounded rowid batches via
     # purge_blocks_without_miner_signature/0.
+    set_indexes_flag(indexes_ready)
     {:ok, %SyncSql{worker: spawn_link(&worker/0), indexes_ready: indexes_ready}}
   end
+
+  # Visible to the worker process (which must never call back into this GenServer,
+  # see purge_blocks_without_miner_signature/0 flush handshake).
+  defp set_indexes_flag(ready?), do: :persistent_term.put({__MODULE__, :indexes_ready}, ready?)
+
+  defp indexes_flag?(), do: :persistent_term.get({__MODULE__, :indexes_ready}, true)
 
   defp ensure_indexes() do
     missing =
@@ -107,11 +119,13 @@ defmodule Model.SyncSql do
 
   defp build_async_indexes(missing) do
     path = Diode.data_dir("sync.sq3") |> to_charlist()
-    {:ok, conn} = Sqlitex.Server.start_link(path, db_timeout: :infinity)
+    # NOTE: esqlite3:receive_answer/2 raises badarith on :infinity, so use a finite timeout.
+    {:ok, conn} = Sqlitex.Server.start_link(path, db_timeout: @index_db_timeout_ms)
 
     try do
+      # busy_timeout must be set first: switching journal_mode itself needs a lock.
+      Sql.query!(conn, "PRAGMA busy_timeout = 30000", [])
       Sql.query!(conn, "PRAGMA journal_mode = WAL", [])
-      Sql.query!(conn, "PRAGMA busy_timeout = 5000", [])
       build_indexes_sequentially(conn, missing)
       :ok
     after
@@ -131,29 +145,49 @@ defmodule Model.SyncSql do
     {:noreply, %SyncSql{state | cache: %{}, cache_order: :queue.new(), cache_size: 0}}
   end
 
-  def handle_info({:build_async_indexes, missing}, %SyncSql{} = state) do
+  def handle_info({:build_async_indexes, missing}, %SyncSql{index_builder: nil} = state) do
     owner = self()
 
-    spawn(fn ->
-      try do
+    {pid, ref} =
+      spawn_monitor(fn ->
         build_async_indexes(missing)
         send(owner, :async_indexes_ready)
-      catch
-        kind, reason ->
-          Logger.error(
-            "SyncSql: async index build failed (#{inspect({kind, reason})}); retrying in 5s"
-          )
+      end)
 
-          Process.send_after(owner, {:build_async_indexes, missing}, 5_000)
-      end
-    end)
+    {:noreply, %SyncSql{state | index_builder: {pid, ref, missing}, index_retry: nil}}
+  end
 
+  # a builder is already running
+  def handle_info({:build_async_indexes, _missing}, %SyncSql{} = state) do
     {:noreply, state}
   end
 
   def handle_info(:async_indexes_ready, %SyncSql{} = state) do
+    set_indexes_flag(true)
     {:noreply, %SyncSql{state | indexes_ready: true}}
   end
+
+  # ANY exit of the builder other than a completed build (exception, connection exit,
+  # kill) must schedule a retry, otherwise indexes_ready would stay false forever.
+  def handle_info(
+        {:DOWN, ref, :process, _pid, reason},
+        %SyncSql{index_builder: {_, ref, missing}} = state
+      ) do
+    state = %SyncSql{state | index_builder: nil}
+
+    if state.indexes_ready do
+      {:noreply, state}
+    else
+      Logger.error(
+        "SyncSql: async index build exited (#{inspect(reason)}) before completion; retrying in #{@index_retry_ms}ms"
+      )
+
+      timer = Process.send_after(self(), {:build_async_indexes, missing}, @index_retry_ms)
+      {:noreply, %SyncSql{state | index_retry: timer}}
+    end
+  end
+
+  def handle_info(_msg, %SyncSql{} = state), do: {:noreply, state}
 
   @doc """
   Remove SyncSql rows (and queued blocks) whose wire header has no usable miner signature.
@@ -193,7 +227,18 @@ defmodule Model.SyncSql do
     blocks
   end
 
+  # While a background CREATE INDEX holds SQLite's write lock on sync.sq3, flushing would
+  # hit SQLITE_BUSY. Blocks stay queued in SyncSql.state.queue (so search_parent keeps
+  # working) and in this process' mailbox/batch until the build completes.
+  defp worker_wait_for_indexes() do
+    if not indexes_flag?() do
+      Process.sleep(@index_wait_poll_ms)
+      worker_wait_for_indexes()
+    end
+  end
+
   defp worker_flush(blocks) do
+    worker_wait_for_indexes()
     all_hashes = Enum.map(blocks, &Chain.Block.hash/1)
 
     encoded_rows =

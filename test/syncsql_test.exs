@@ -462,13 +462,96 @@ defmodule SyncSqlTest do
 
   test "R2-F3: clean_before skips synchronous deletes while indexes_ready is false" do
     assert SyncSql.indexes_ready?() == true
-    :sys.replace_state(SyncSql, fn st -> %{st | indexes_ready: false} end)
+    set_indexes_ready(false)
 
     try do
       assert SyncSql.indexes_ready?() == false
       assert :ok = SyncSql.clean_before(999_999)
     after
-      :sys.replace_state(SyncSql, fn st -> %{st | indexes_ready: true} end)
+      set_indexes_ready(true)
+    end
+  end
+
+  test "R3-F4: worker defers DB flushes while indexes build, then flushes on completion" do
+    b = make_block(77_001, :crypto.hash(:sha256, "r3f4_b"), :crypto.hash(:sha256, "r3f4_p"))
+    %{worker: worker} = :sys.get_state(SyncSql)
+    set_indexes_ready(false)
+
+    try do
+      send(worker, {:insert_block, b})
+      send(worker, {:flush, self()})
+      refute_receive :flush_done, 600
+
+      [[count: c]] =
+        Sql.query!(SyncSql, "SELECT COUNT(*) AS count FROM blocks WHERE number = 77001", [])
+
+      assert c == 0
+    after
+      set_indexes_ready(true)
+    end
+
+    assert_receive :flush_done, 5_000
+
+    [[count: c]] =
+      Sql.query!(SyncSql, "SELECT COUNT(*) AS count FROM blocks WHERE number = 77001", [])
+
+    assert c == 1
+  end
+
+  test "R3-F1/F2: background builder uses a finite-timeout connection and completes" do
+    set_indexes_ready(false)
+    # Empty missing list: exercises the dedicated connection + PRAGMA order + completion
+    send(SyncSql, {:build_async_indexes, []})
+    wait_until(fn -> SyncSql.indexes_ready?() end)
+    assert :persistent_term.get({SyncSql, :indexes_ready}) == true
+  end
+
+  test "R3-F3: any abnormal builder exit schedules a retry instead of staying unready forever" do
+    set_indexes_ready(false)
+
+    try do
+      send(
+        SyncSql,
+        {:build_async_indexes, [{"bad_idx", "CREATE INDEX bad_idx ON no_such_table (x)"}]}
+      )
+
+      wait_until(fn ->
+        st = :sys.get_state(SyncSql)
+        st.index_builder == nil and is_reference(st.index_retry)
+      end)
+
+      st = :sys.get_state(SyncSql)
+      assert st.indexes_ready == false
+      assert is_integer(Process.read_timer(st.index_retry))
+      Process.cancel_timer(st.index_retry)
+
+      # Killing a running builder must also retry. The monitor must be owned by SyncSql, so
+      # spawn the stand-in builder from inside the SyncSql process.
+      :sys.replace_state(SyncSql, fn st ->
+        {pid, ref} = spawn_monitor(fn -> receive do: (:never -> :ok) end)
+        %{st | index_builder: {pid, ref, []}, index_retry: nil}
+      end)
+
+      {pid, _ref, _missing} = :sys.get_state(SyncSql).index_builder
+      Process.exit(pid, :kill)
+      wait_until(fn -> is_reference(:sys.get_state(SyncSql).index_retry) end)
+      assert :sys.get_state(SyncSql).index_builder == nil
+      Process.cancel_timer(:sys.get_state(SyncSql).index_retry)
+    after
+      set_indexes_ready(true)
+    end
+  end
+
+  defp set_indexes_ready(ready?) do
+    :persistent_term.put({SyncSql, :indexes_ready}, ready?)
+    :sys.replace_state(SyncSql, fn st -> %{st | indexes_ready: ready?, index_retry: nil} end)
+  end
+
+  defp wait_until(fun, tries \\ 400) do
+    cond do
+      fun.() -> :ok
+      tries == 0 -> flunk("condition not met in time")
+      true -> Process.sleep(25) && wait_until(fun, tries - 1)
     end
   end
 
