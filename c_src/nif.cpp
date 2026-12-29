@@ -207,12 +207,12 @@ struct hash<uint160_t> {
         memcpy(&a, k.value, 8);
         memcpy(&b, k.value + 8, 8);
         memcpy(&c, k.value + 16, 4);
-        std::size_t h = a ^ (b * 0x9e3779b97f4a7c15ULL) ^
+        uint64_t h = a ^ (b * 0x9e3779b97f4a7c15ULL) ^
             (static_cast<uint64_t>(c) * 0xbf58476d1ce4e5b9ULL);
         h ^= h >> 30;
         h *= 0xbf58476d1ce4e5b9ULL;
         h ^= h >> 27;
-        return h;
+        return static_cast<std::size_t>(sizeof(std::size_t) < 8 ? (h ^ (h >> 32)) : h);
     }
 };
 }
@@ -1867,9 +1867,8 @@ account_map_storage_put_map(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         AccountEntry &entry = ensure_account_entry(am->shared, addr);
         ERL_NIF_TERM kv_head, kv_tail = elems[1];
         if (!enif_is_empty_list(env, kv_tail)) {
-            merkletree *mt = materialize_storage(entry);
-            DynamicTreeLock tree_lock(mt);
-            make_writeable_locked(mt);
+            merkletree *mt = nullptr;
+            std::unique_ptr<DynamicTreeLock> tree_lock;
             size_t j = 0;
             while (enif_get_list_cell(env, kv_tail, &kv_head, &kv_tail)) {
                 j++;
@@ -1887,12 +1886,20 @@ account_map_storage_put_map(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
                     return enif_make_badarg(env);
                 }
 
+                if (mt == nullptr) {
+                    mt = materialize_storage(entry);
+                    tree_lock = std::make_unique<DynamicTreeLock>(mt);
+                    make_writeable_locked(mt);
+                }
+
                 bin_t key(key_bin.data, key_bin.data + key_bin.size);
                 uint256_t value((const char *)value_bin.data);
                 mt->shared_state->tree.insert_item(key, value);
                 nif_loop_progress(env, j);
             }
-            entry.compact_storage.reset();
+            if (mt != nullptr) {
+                entry.compact_storage.reset();
+            }
         }
 
         update_state_trie_for_entry(am->shared, addr, entry, hash_ctx);
@@ -2165,12 +2172,15 @@ static bool parse_compact_storage(ErlNifEnv *env, ERL_NIF_TERM storage_term,
             (strcmp(atom, "MapMerkleTree") == 0 ||
              strcmp(atom, "Elixir.MapMerkleTree") == 0)) {
             size_t map_sz = 0;
-            if (enif_get_map_size(env, elems[2], &map_sz)) {
-                entry.compact_storage->slots.reserve(map_sz);
+            if (!enif_get_map_size(env, elems[2], &map_sz)) {
+                return false;
             }
+            entry.compact_storage->slots.reserve(map_sz);
             ERL_NIF_TERM key, value;
             ErlNifMapIterator iter;
-            enif_map_iterator_create(env, elems[2], &iter, ERL_NIF_MAP_ITERATOR_FIRST);
+            if (!enif_map_iterator_create(env, elems[2], &iter, ERL_NIF_MAP_ITERATOR_FIRST)) {
+                return false;
+            }
 
             while (enif_map_iterator_get_pair(env, &iter, &key, &value)) {
                 ErlNifBinary key_binary, value_binary;
@@ -2376,6 +2386,7 @@ static bool build_compact_storage_items(ErlNifEnv *env, const AccountEntry &entr
                 return false;
             }
             out_map = new_map;
+            nif_loop_progress(env, progress_base + i + k + 1);
         }
         return true;
     }
