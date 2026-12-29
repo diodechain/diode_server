@@ -249,28 +249,46 @@ Tree::~Tree() {
 }
 
 ItemId Tree::insert_path(ItemId node_id, pair_t &pair) {
+    ItemId orig_id = node_id;
     node_id = fork_for_write(node_id);
-    Item *node = pool->get(node_id);
-    if (node->is_leaf) {
-        if (pair.value.is_null()) {
-            map_delete(*node->leaf_bucket, pair.key);
-        } else {
-            map_put(*node->leaf_bucket, pair);
-            split_node(node_id);
+    bool cloned = (node_id != orig_id);
+    try {
+        Item *node = pool->get(node_id);
+        if (node->is_leaf) {
+            if (pair.value.is_null()) {
+                map_delete(*node->leaf_bucket, pair.key);
+            } else {
+                bool existed = (map_get(*node->leaf_bucket, pair.key) != nullptr);
+                map_put(*node->leaf_bucket, pair);
+                try {
+                    split_node(node_id);
+                } catch (...) {
+                    if (!cloned && !existed) {
+                        map_delete(*node->leaf_bucket, pair.key);
+                    }
+                    throw;
+                }
+            }
+            node->dirty = true;
+            return node_id;
         }
-        node->dirty = true;
-        return node_id;
-    }
-    if (decide(pair, node->prefix.size())) {
-        ItemId newL = insert_path(node->left_id, pair);
-        pool->set_left(node_id, newL);
+        if (decide(pair, node->prefix.size())) {
+            ItemId newL = insert_path(node->left_id, pair);
+            pool->set_left(node_id, newL);
+            pool->get(node_id)->dirty = true;
+            return node_id;
+        }
+        ItemId newR = insert_path(node->right_id, pair);
+        pool->set_right(node_id, newR);
         pool->get(node_id)->dirty = true;
         return node_id;
+    } catch (...) {
+        if (cloned) {
+            pool->incr_ref(node_id);
+            pool->decr_ref(node_id);
+        }
+        throw;
     }
-    ItemId newR = insert_path(node->right_id, pair);
-    pool->set_right(node_id, newR);
-    pool->get(node_id)->dirty = true;
-    return node_id;
 }
 
 void Tree::split_node(ItemId tree_id) {
@@ -391,53 +409,64 @@ ItemId Tree::update_merkle_hash_count(ItemId item_id, bin_t &binary_buffer) {
     }
     // Never mutate shared nodes in place (e.g., collapsing an internal node into a leaf
     // or writing dirty hash_values across concurrently hashed forked trees).
+    bool cloned = false;
     if (!pool->is_unique(item_id)) {
-        item_id = fork_for_write(item_id);
+        ItemId new_id = fork_for_write(item_id);
+        cloned = (new_id != item_id);
+        item_id = new_id;
         item = pool->get(item_id);
     }
-    Item &it = *item;
-    if (it.is_leaf) {
-        if (it.leaf_bucket->size() > LEAF_SIZE) {
-            split_node(item_id);
-            return update_merkle_hash_count(item_id, binary_buffer);
-        } else {
-            bucket_to_leafes(it, binary_buffer);
-            it.hash_count = it.leaf_bucket->size();
-        }
-    } else {
-        ItemId new_left = update_merkle_hash_count(it.left_id, binary_buffer);
-        if (new_left != it.left_id) {
-            pool->set_left(item_id, new_left);
-        }
-        ItemId new_right = update_merkle_hash_count(it.right_id, binary_buffer);
-        if (new_right != it.right_id) {
-            pool->set_right(item_id, new_right);
-        }
-        Item *left = pool->get(it.left_id);
-        Item *right = pool->get(it.right_id);
-        it.hash_count = left->hash_count + right->hash_count;
-        uint256_t *hv = it.ensure_hashes();
-        if (it.hash_count <= LEAF_SIZE) {
-            if (!it.leaf_bucket) {
-                it.leaf_bucket = new pair_list_t(*this);
+    try {
+        Item &it = *item;
+        if (it.is_leaf) {
+            if (it.leaf_bucket->size() > LEAF_SIZE) {
+                split_node(item_id);
+                return update_merkle_hash_count(item_id, binary_buffer);
+            } else {
+                bucket_to_leafes(it, binary_buffer);
+                it.hash_count = it.leaf_bucket->size();
             }
-            it.each(*this, [&it](pair_t &pair) {
-                map_put(*it.leaf_bucket, pair);
-            });
-            pool->set_left(item_id, kItemNull);
-            pool->set_right(item_id, kItemNull);
-            it.is_leaf = true;
-            bucket_to_leafes(it, binary_buffer);
         } else {
-            for (int i = 0; i < LEAF_SIZE; i++) {
-                uint256_t *lh = left->ensure_hashes();
-                uint256_t *rh = right->ensure_hashes();
-                hv[i] = signature(lh[i], rh[i], binary_buffer);
+            ItemId new_left = update_merkle_hash_count(it.left_id, binary_buffer);
+            if (new_left != it.left_id) {
+                pool->set_left(item_id, new_left);
+            }
+            ItemId new_right = update_merkle_hash_count(it.right_id, binary_buffer);
+            if (new_right != it.right_id) {
+                pool->set_right(item_id, new_right);
+            }
+            Item *left = pool->get(it.left_id);
+            Item *right = pool->get(it.right_id);
+            it.hash_count = left->hash_count + right->hash_count;
+            uint256_t *hv = it.ensure_hashes();
+            if (it.hash_count <= LEAF_SIZE) {
+                if (!it.leaf_bucket) {
+                    it.leaf_bucket = new pair_list_t(*this);
+                }
+                it.each(*this, [&it](pair_t &pair) {
+                    map_put(*it.leaf_bucket, pair);
+                });
+                pool->set_left(item_id, kItemNull);
+                pool->set_right(item_id, kItemNull);
+                it.is_leaf = true;
+                bucket_to_leafes(it, binary_buffer);
+            } else {
+                for (int i = 0; i < LEAF_SIZE; i++) {
+                    uint256_t *lh = left->ensure_hashes();
+                    uint256_t *rh = right->ensure_hashes();
+                    hv[i] = signature(lh[i], rh[i], binary_buffer);
+                }
             }
         }
+        it.dirty = false;
+        return item_id;
+    } catch (...) {
+        if (cloned) {
+            pool->incr_ref(item_id);
+            pool->decr_ref(item_id);
+        }
+        throw;
     }
-    it.dirty = false;
-    return item_id;
 }
 
 uint256_t Tree::root_hash() {

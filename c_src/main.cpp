@@ -409,6 +409,74 @@ int test_security_hardening() {
         return 1;
     }
 
+    // 10. F8 regression: insert_item throwing in split_node must roll back the 17th item
+    // and never leak unlinked clones on unique OR forked trees.
+    Tree rollback_tree;
+    Item *rb_root = rollback_tree.pool->get(rollback_tree.root_id);
+    for (int i = 0; i < 256; i++) {
+        rb_root->prefix.push_back(false);
+    }
+    for (int i = 0; i < LEAF_SIZE; i++) {
+        bin_t k(32, 0);
+        k[31] = static_cast<uint8_t>(i);
+        uint256_t v;
+        v.value[31] = static_cast<uint8_t>(i + 1);
+        pair_t p(k, v);
+        rb_root->leaf_bucket->push_back(p);
+    }
+    uint256_t rb_hash_before = rollback_tree.root_hash();
+    size_t rb_live_before = rollback_tree.pool->live_nodes();
+
+    bin_t extra_key(32, 0);
+    extra_key[31] = static_cast<uint8_t>(LEAF_SIZE);
+    uint256_t extra_val;
+    extra_val.value[31] = 99;
+
+    // 10a. Unique tree rollback
+    bool rb_threw = false;
+    try {
+        rollback_tree.insert_item(extra_key, extra_val);
+    } catch (const std::length_error &) {
+        rb_threw = true;
+    }
+    if (!rb_threw || rollback_tree.size() != LEAF_SIZE ||
+        rollback_tree.root_hash() != rb_hash_before ||
+        rollback_tree.pool->live_nodes() != rb_live_before) {
+        std::cout << "security: unique insert_item rollback failed!" << std::endl;
+        return 1;
+    }
+
+    // 10b. Forked tree clone cleanup
+    Tree rollback_fork(rollback_tree);
+    bool fork_threw = false;
+    try {
+        rollback_fork.insert_item(extra_key, extra_val);
+    } catch (const std::length_error &) {
+        fork_threw = true;
+    }
+    if (!fork_threw || rollback_fork.size() != LEAF_SIZE ||
+        rollback_tree.size() != LEAF_SIZE ||
+        rollback_fork.pool->live_nodes() != rb_live_before) {
+        std::cout << "security: forked insert_item clone cleanup failed!" << std::endl;
+        return 1;
+    }
+
+    // 10c. update_merkle_hash_count clone cleanup when split_node throws on dirty shared leaf
+    Item *dp_root = rollback_tree.pool->get(rollback_tree.root_id);
+    pair_t extra_pair(extra_key, extra_val);
+    dp_root->leaf_bucket->push_back(extra_pair);
+    dp_root->dirty = true;
+    bool umh_threw = false;
+    try {
+        rollback_fork.root_hash();
+    } catch (const std::length_error &) {
+        umh_threw = true;
+    }
+    if (!umh_threw || rollback_tree.pool->live_nodes() != rb_live_before) {
+        std::cout << "security: update_merkle_hash_count clone cleanup failed!" << std::endl;
+        return 1;
+    }
+
     std::cout << "security_hardening ok" << std::endl;
     return 0;
 }
