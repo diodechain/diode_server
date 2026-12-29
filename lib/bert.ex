@@ -97,7 +97,7 @@ defmodule BertInt do
         raise ArgumentError, "nested compressed ETF payload is not allowed"
 
       _ ->
-        :erlang.binary_to_term(<<131, inflated::binary>>, [:safe])
+        safe_decode(<<131, inflated::binary>>)
     end
   end
 
@@ -112,7 +112,63 @@ defmodule BertInt do
       raise ArgumentError, "bert payload exceeds max size (#{byte_size(bin)} > #{max_bytes})"
     end
 
+    safe_decode(bin)
+  end
+
+  defp safe_decode(bin) do
+    ensure_app_modules_loaded()
     :erlang.binary_to_term(bin, [:safe])
+  end
+
+  @modules_loaded_key {__MODULE__, :app_modules_loaded}
+
+  @doc """
+  `:erlang.binary_to_term/2` with `[:safe]` only accepts atoms that already exist. In
+  interactive (non-embedded) mode modules are loaded lazily, so a cold boot decoding
+  persisted terms (`%Chain.Header{}`, `%Chain.State{}`, ...) would otherwise fail because the
+  struct/module atoms were never interned. Load every module of the application once
+  (idempotent) so legitimate persisted atoms exist, while attacker-created atoms are
+  still rejected.
+  """
+  @spec ensure_app_modules_loaded() :: :ok
+  def ensure_app_modules_loaded() do
+    if :persistent_term.get(@modules_loaded_key, false) do
+      :ok
+    else
+      # Referencing the NIF-only atoms interns them with this module (see persisted_nif_atoms/0).
+      _ = persisted_nif_atoms()
+      _ = Application.load(Diode)
+
+      case Application.spec(Diode, :modules) do
+        modules when is_list(modules) -> Enum.each(modules, &Code.ensure_loaded/1)
+        _ -> :ok
+      end
+
+      :persistent_term.put(@modules_loaded_key, true)
+      :ok
+    end
+  end
+
+  @doc """
+  Atoms that `c_src/nif.cpp` creates (`make_atom/2`) when compacting accounts
+  (`CAccountMap.compact/1`) and that therefore appear in persisted block state terms, yet are
+  not referenced by any Elixir module (e.g. the `MapMerkleTree` storage-root tag). They must
+  exist before `[:safe]` decoding on a cold boot.
+  """
+  @spec persisted_nif_atoms() :: [atom()]
+  def persisted_nif_atoms() do
+    [
+      MapMerkleTree,
+      Chain.Account,
+      :__struct__,
+      :nonce,
+      :balance,
+      :storage_root,
+      :code,
+      :code_hash,
+      :root_hash,
+      :map_backed
+    ]
   end
 
   defp try_bounded_zlib_unzip(term, max_bytes) do
