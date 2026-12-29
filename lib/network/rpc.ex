@@ -745,8 +745,10 @@ defmodule Network.Rpc do
   defp parse_get_logs_ref([%{"fromBlock" => <<hash::binary-size(32)>>}]), do: {:ok, hash}
 
   defp parse_get_logs_ref([%{"fromBlock" => <<"0x", hex::binary>>}]) when byte_size(hex) > 0 do
-    case Base.decode16(hex, case: :mixed) do
-      {:ok, bin} when byte_size(bin) == 32 -> {:ok, bin}
+    padded = if rem(byte_size(hex), 2) == 1, do: "0" <> hex, else: hex
+
+    case Base.decode16(padded, case: :mixed) do
+      {:ok, bin} when byte_size(hex) == 64 and byte_size(bin) == 32 -> {:ok, bin}
       {:ok, bin} -> {:ok, :binary.decode_unsigned(bin)}
       :error -> :error
     end

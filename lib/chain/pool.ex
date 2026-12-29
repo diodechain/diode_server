@@ -4,7 +4,15 @@
 defmodule Chain.Pool do
   alias Chain.Transaction
   use GenServer
-  defstruct transactions: %{}, meta: %{}, sender_counts: %{}, next_seq: 0
+
+  defstruct transactions: %{},
+            meta: %{},
+            sender_counts: %{},
+            exec_set: :gb_sets.new(),
+            unexec_set: :gb_sets.new(),
+            expiry_q: :queue.new(),
+            next_seq: 0
+
   @type t :: %Chain.Pool{}
 
   @max_pool_size 10_000
@@ -55,6 +63,7 @@ defmodule Chain.Pool do
     key = Transaction.hash(tx)
     from = safe_from(tx)
     gas_price = Transaction.gas_price(tx)
+    {executable?, affordable?} = classify_tx(tx, from)
     now = System.os_time(:second)
     ttl = ttl_seconds()
 
@@ -70,16 +79,18 @@ defmodule Chain.Pool do
             {:reply, {:error, :sender_pool_full}, pool}
 
           map_size(pool.transactions) >= @max_pool_size ->
-            case evict_lowest_fee(pool, gas_price) do
+            case evict_victim(pool, gas_price, executable?, affordable?) do
               {:ok, pruned} ->
-                {:reply, {:ok, false}, insert_tx(pruned, key, tx, from, gas_price, now)}
+                {:reply, {:ok, false},
+                 insert_tx(pruned, key, tx, from, gas_price, executable?, affordable?, now)}
 
               :full ->
                 {:reply, {:error, :pool_full}, pool}
             end
 
           true ->
-            {:reply, {:ok, false}, insert_tx(pool, key, tx, from, gas_price, now)}
+            {:reply, {:ok, false},
+             insert_tx(pool, key, tx, from, gas_price, executable?, affordable?, now)}
         end
       end)
 
@@ -104,13 +115,14 @@ defmodule Chain.Pool do
     new_key = Transaction.hash(new_tx)
     from = safe_from(new_tx)
     gas_price = Transaction.gas_price(new_tx)
+    {executable?, affordable?} = classify_tx(new_tx, from)
     now = System.os_time(:second)
 
     cast(fn pool ->
       pool =
         pool
-        |> drop_keys([old_key])
-        |> insert_tx(new_key, new_tx, from, gas_price, now)
+        |> drop_keys([old_key, new_key])
+        |> insert_tx(new_key, new_tx, from, gas_price, executable?, affordable?, now)
 
       {:noreply, pool}
     end)
@@ -123,10 +135,42 @@ defmodule Chain.Pool do
     end)
   end
 
+  @doc false
+  @spec debug_state() :: map()
+  def debug_state() do
+    call(fn pool, _from ->
+      {:reply,
+       %{
+         size: map_size(pool.transactions),
+         sender_counts: pool.sender_counts,
+         exec_size: :gb_sets.size(pool.exec_set),
+         unexec_size: :gb_sets.size(pool.unexec_set)
+       }, pool}
+    end)
+  end
+
   defp safe_from(tx) do
     Transaction.from(tx)
   rescue
     _ -> nil
+  end
+
+  defp classify_tx(tx, from) do
+    if from != nil and Process.whereis(Chain) != nil do
+      try do
+        Chain.with_peak_state(fn peak_state ->
+          acc = Chain.State.ensure_account(peak_state, from)
+          needed = Transaction.value(tx) + Transaction.gas_limit(tx) * Transaction.gas_price(tx)
+          affordable? = acc.balance >= needed
+          executable? = affordable? and Transaction.nonce(tx) == acc.nonce
+          {executable?, affordable?}
+        end)
+      catch
+        _, _ -> {true, true}
+      end
+    else
+      {false, false}
+    end
   end
 
   defp ttl_seconds() do
@@ -142,10 +186,22 @@ defmodule Chain.Pool do
     end
   end
 
-  defp insert_tx(pool, key, tx, from, gas_price, now) do
+  defp insert_tx(pool, key, tx, from, gas_price, executable?, affordable?, now) do
     seq = pool.next_seq + 1
-    meta = Map.put(pool.meta, key, {from, gas_price, seq, now})
+    rank = if(affordable?, do: 1, else: 0)
+
+    {exec_set, unexec_set, bucket_entry} =
+      if executable? do
+        entry = {gas_price, seq, key}
+        {:gb_sets.add(entry, pool.exec_set), pool.unexec_set, {:exec, entry}}
+      else
+        entry = {rank, gas_price, seq, key}
+        {pool.exec_set, :gb_sets.add(entry, pool.unexec_set), {:unexec, entry}}
+      end
+
+    meta = Map.put(pool.meta, key, {from, gas_price, seq, now, bucket_entry})
     txs = Map.put(pool.transactions, key, tx)
+    expiry_q = :queue.in({now, seq, key}, pool.expiry_q)
 
     sender_counts =
       if from != nil do
@@ -154,7 +210,16 @@ defmodule Chain.Pool do
         pool.sender_counts
       end
 
-    %{pool | transactions: txs, meta: meta, sender_counts: sender_counts, next_seq: seq}
+    %{
+      pool
+      | transactions: txs,
+        meta: meta,
+        sender_counts: sender_counts,
+        exec_set: exec_set,
+        unexec_set: unexec_set,
+        expiry_q: expiry_q,
+        next_seq: seq
+    }
   end
 
   defp drop_keys(pool, keys) do
@@ -163,7 +228,13 @@ defmodule Chain.Pool do
         {nil, _} ->
           %{acc | transactions: Map.delete(acc.transactions, key)}
 
-        {{from, _gp, _seq, _ts}, rest_meta} ->
+        {{from, _gp, _seq, _ts, bucket_entry}, rest_meta} ->
+          {exec_set, unexec_set} =
+            case bucket_entry do
+              {:exec, entry} -> {:gb_sets.delete_any(entry, acc.exec_set), acc.unexec_set}
+              {:unexec, entry} -> {acc.exec_set, :gb_sets.delete_any(entry, acc.unexec_set)}
+            end
+
           sender_counts =
             if from != nil do
               case Map.get(acc.sender_counts, from, 0) do
@@ -178,34 +249,55 @@ defmodule Chain.Pool do
             acc
             | transactions: Map.delete(acc.transactions, key),
               meta: rest_meta,
-              sender_counts: sender_counts
+              sender_counts: sender_counts,
+              exec_set: exec_set,
+              unexec_set: unexec_set
           }
       end
     end)
   end
 
   defp evict_expired(pool, cutoff) do
-    expired =
-      for {key, {_from, _gp, _seq, ts}} <- pool.meta, ts < cutoff do
-        key
-      end
+    case :queue.out(pool.expiry_q) do
+      {{:value, {ts, seq, key}}, rest} when ts < cutoff ->
+        pool = %{pool | expiry_q: rest}
 
-    if expired == [], do: pool, else: drop_keys(pool, expired)
-  end
+        case Map.get(pool.meta, key) do
+          {_from, _gp, ^seq, _entry_ts, _bucket} ->
+            evict_expired(drop_keys(pool, [key]), cutoff)
 
-  defp evict_lowest_fee(pool, new_gas_price) do
-    victim =
-      Enum.min_by(
-        pool.meta,
-        fn {_key, {_from, gp, seq, _ts}} -> {gp, seq} end,
-        fn -> nil end
-      )
-
-    case victim do
-      {victim_key, {_from, victim_gp, _seq, _ts}} when victim_gp < new_gas_price ->
-        {:ok, drop_keys(pool, [victim_key])}
+          _ ->
+            evict_expired(pool, cutoff)
+        end
 
       _ ->
+        pool
+    end
+  end
+
+  defp evict_victim(pool, new_gas_price, new_exec?, new_affordable?) do
+    cond do
+      not :gb_sets.is_empty(pool.unexec_set) ->
+        {victim_rank, victim_gp, _seq, victim_key} = :gb_sets.smallest(pool.unexec_set)
+        new_rank = if(new_affordable?, do: 1, else: 0)
+
+        if new_exec? or new_rank > victim_rank or
+             (new_rank == victim_rank and victim_gp < new_gas_price) do
+          {:ok, drop_keys(pool, [victim_key])}
+        else
+          :full
+        end
+
+      new_exec? and not :gb_sets.is_empty(pool.exec_set) ->
+        {victim_gp, _seq, victim_key} = :gb_sets.smallest(pool.exec_set)
+
+        if victim_gp < new_gas_price do
+          {:ok, drop_keys(pool, [victim_key])}
+        else
+          :full
+        end
+
+      true ->
         :full
     end
   end

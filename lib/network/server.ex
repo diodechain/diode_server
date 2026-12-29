@@ -305,9 +305,11 @@ defmodule Network.Server do
       {:error, :closed} ->
         # Connection abort before handshake
         Logger.info("#{state.protocol} Anomaly - Connection closed before TLS handshake")
+        Process.sleep(50)
 
       {:error, reason} ->
         Logger.warning("#{state.protocol} transport_accept error: #{inspect(reason)}")
+        Process.sleep(50)
 
       {:ok, newSocket} ->
         if :atomics.add_get(in_flight, 1, 1) > @max_concurrent_handshakes do

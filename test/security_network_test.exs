@@ -61,6 +61,18 @@ defmodule SecurityNetworkTest do
 
     assert is_list(logs)
 
+    # Valid odd-length hex Ethereum block quantities must be accepted (F12)
+    for ok_ref <- ["0x0", "0x1", "0x00", "0x01"] do
+      assert {200, %{"result" => list}} =
+               Rpc.handle_jsonrpc(%{
+                 "method" => "eth_getLogs",
+                 "params" => [%{"fromBlock" => ok_ref}],
+                 "id" => 1
+               })
+
+      assert is_list(list)
+    end
+
     for bad <- [
           %{"badKey" => 1},
           %{"blockHash" => "invalid"},
@@ -157,6 +169,111 @@ defmodule SecurityNetworkTest do
       |> Transaction.sign(priv)
 
     assert {:error, :sender_pool_full} = Chain.Pool.add_transaction(overflow, false)
+  end
+
+  test "Chain.Pool evicts unaffordable high-gasPrice future-nonce spam before executable tx (F1-R2)" do
+    to = Wallet.address!(Wallet.new())
+
+    # Inject 10_000 unexecutable zero-balance txs with astronomical gasPrice directly into Pool state
+    # (equivalent to 157 fresh zero-balance wallets x 64 future nonces, running fast in unit test).
+    spam_entries =
+      for i <- 1..Chain.Pool.max_pool_size() do
+        from = <<i::160>>
+        key = <<i::256>>
+        gp = 1_000_000_000_000_000_000_000_000_000_000
+
+        tx = %Transaction{
+          chain_id: Diode.chain_id(),
+          nonce: 1,
+          gasPrice: gp,
+          gasLimit: 21_000,
+          to: to,
+          value: 0,
+          data: <<>>
+        }
+
+        {key, tx, from, gp, i}
+      end
+
+    :sys.replace_state(Chain.Pool, fn _state ->
+      now = System.os_time(:second)
+
+      Enum.reduce(spam_entries, %Chain.Pool{}, fn {key, tx, from, gp, seq}, acc ->
+        entry = {0, gp, seq, key}
+
+        %{
+          acc
+          | transactions: Map.put(acc.transactions, key, tx),
+            meta: Map.put(acc.meta, key, {from, gp, seq, now, {:unexec, entry}}),
+            sender_counts: Map.update(acc.sender_counts, from, 1, &(&1 + 1)),
+            unexec_set: :gb_sets.add(entry, acc.unexec_set),
+            expiry_q: :queue.in({now, seq, key}, acc.expiry_q),
+            next_seq: seq
+        }
+      end)
+    end)
+
+    # A valid executable nonce-0 tx with gasPrice 0 must evict unexecutable spam instead of 503
+    fresh_wallet = Wallet.new()
+
+    good_tx =
+      %Transaction{
+        chain_id: Diode.chain_id(),
+        nonce: 0,
+        gasPrice: 0,
+        gasLimit: 21_000,
+        to: to,
+        value: 0,
+        data: <<>>
+      }
+      |> Transaction.sign(Wallet.privkey!(fresh_wallet))
+
+    assert %Transaction{} = Chain.Pool.add_transaction(good_tx, false)
+    st = Chain.Pool.debug_state()
+    assert st.size == Chain.Pool.max_pool_size()
+    assert st.exec_size == 1
+    assert st.unexec_size == Chain.Pool.max_pool_size() - 1
+  end
+
+  test "Chain.Pool.replace_transaction does not double-count sender_counts when new_key exists (F14)" do
+    wallet = Wallet.new()
+    priv = Wallet.privkey!(wallet)
+    from = Wallet.address!(wallet)
+    to = Wallet.address!(Wallet.new())
+
+    tx1 =
+      %Transaction{
+        chain_id: Diode.chain_id(),
+        nonce: 0,
+        gasPrice: 0,
+        gasLimit: 21_000,
+        to: to,
+        value: 0,
+        data: <<>>
+      }
+      |> Transaction.sign(priv)
+
+    tx2 =
+      %Transaction{
+        chain_id: Diode.chain_id(),
+        nonce: 1,
+        gasPrice: 0,
+        gasLimit: 21_000,
+        to: to,
+        value: 0,
+        data: <<>>
+      }
+      |> Transaction.sign(priv)
+
+    assert %Transaction{} = Chain.Pool.add_transaction(tx1, false)
+    assert %Transaction{} = Chain.Pool.add_transaction(tx2, false)
+    assert Map.get(Chain.Pool.debug_state().sender_counts, from) == 2
+
+    Chain.Pool.replace_transaction(tx1, tx2)
+    # Sync with GenServer
+    st = Chain.Pool.debug_state()
+    assert st.size == 1
+    assert Map.get(st.sender_counts, from) == 1
   end
 
   test "EdgeV2 bounds window_size, keys, nonce gap, and avoids infinite recursion" do
