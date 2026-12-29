@@ -8,8 +8,16 @@ defmodule Model.SyncSql do
   require Logger
 
   @parent_search_depth 10_000
+  @max_cache_size 4_096
+  @worker_batch_size 500
+  @worker_idle_ms 50
+  @resolve_fetch_batch_size 200
+  @clean_batch_size 10_000
+  @purge_batch_size 500
+  @max_vacuum_pages 100_000
+  @sync_zstd_level 1
 
-  defstruct queue: %{}, worker: nil, cache: %{}
+  defstruct queue: %{}, worker: nil, cache: %{}, cache_order: :queue.new(), cache_size: 0
 
   defp query!(sql, params) do
     Sql.query!(__MODULE__, sql, bind: params)
@@ -34,26 +42,26 @@ defmodule Model.SyncSql do
             data BLOB
           )
       """)
+
+      Sql.query!(db, """
+          CREATE INDEX IF NOT EXISTS idx_blocks_parent_hash ON blocks (parent_hash)
+      """)
+
+      Sql.query!(db, """
+          CREATE INDEX IF NOT EXISTS idx_blocks_number ON blocks (number)
+      """)
     end)
 
-    {purged, _} = purge_invalid_blocks_from_db_and_queue(%{})
-
-    if purged > 0 do
-      Logger.info("SyncSql: purged #{purged} block(s) without miner_signature on startup")
-    end
-
+    # Never full-scan/decode the entire sync.sq3 table on startup (a 18+ GB table
+    # OOMs/hangs BEAM). Invalid wire blocks are rejected on insert, skipped on
+    # resolve, and can be purged on demand in bounded rowid batches via
+    # purge_blocks_without_miner_signature/0.
     {:ok, %SyncSql{worker: spawn_link(&worker/0)}}
   end
 
-  # def fetch_block(hash) do
-  #   Sql.fetch!(__MODULE__, "SELECT data FROM blocks WHERE hash = ?1", [hash])
-  # end
-
-  # def handle_cast({:insert_block, block}, state = %SyncSql{queue: queue, worker: worker}) do
-  #   send(worker, {:insert_block, block})
-  #   queue = Map.put(queue, Chain.Block.hash(block), block)
-  #   {:noreply, %SyncSql{state | queue: queue}}
-  # end
+  def handle_cast({:done_batch, hashes}, state = %SyncSql{queue: queue}) do
+    {:noreply, %SyncSql{state | queue: Map.drop(queue, hashes)}}
+  end
 
   def handle_cast({:done, hash}, state = %SyncSql{queue: queue}) do
     {:noreply, %SyncSql{state | queue: Map.delete(queue, hash)}}
@@ -61,6 +69,7 @@ defmodule Model.SyncSql do
 
   @doc """
   Remove SyncSql rows (and queued blocks) whose wire header has no usable miner signature.
+  Streams in bounded rowid batches so large sync databases do not exhaust RAM.
   Returns the number of rows deleted from the database.
   """
   def purge_blocks_without_miner_signature do
@@ -70,7 +79,7 @@ defmodule Model.SyncSql do
   defp worker_collect() do
     receive do
       {:insert_block, block} ->
-        worker_collect([block])
+        worker_collect([block], 1)
 
       {:flush, from} ->
         send(from, :flush_done)
@@ -78,46 +87,64 @@ defmodule Model.SyncSql do
     end
   end
 
-  defp worker_collect(blocks) when length(blocks) < 20 do
+  defp worker_collect(blocks, count) when count < @worker_batch_size do
     receive do
       {:insert_block, block} ->
-        worker_collect([block | blocks])
+        worker_collect([block | blocks], count + 1)
 
       {:flush, from} ->
         worker_flush(blocks)
         send(from, :flush_done)
         worker_collect()
     after
-      1_000 -> blocks
+      @worker_idle_ms -> blocks
     end
   end
 
-  defp worker_collect(blocks) do
+  defp worker_collect(blocks, _count) do
     blocks
   end
 
+  defp worker_flush([]), do: :ok
+
   defp worker_flush(blocks) do
+    all_hashes = Enum.map(blocks, &Chain.Block.hash/1)
+
     blocks
     |> Enum.filter(&accept_sync_block/1)
     |> then(fn accepted ->
-      with_transaction(fn db ->
-        Enum.each(accepted, fn block ->
-          Sql.query!(
-            db,
-            "INSERT INTO blocks (hash, parent_hash, number, data) VALUES(?1, ?2, ?3, ?4)",
-            bind: [
-              Chain.Block.hash(block),
-              Chain.Block.parent_hash(block),
-              Chain.Block.number(block),
-              BertInt.encode_zstd!(block)
-            ]
-          )
-        end)
-      end)
+      if accepted != [] do
+        with_transaction(fn db ->
+          accepted
+          |> Enum.chunk_every(50)
+          |> Enum.each(fn chunk ->
+            {placeholders, params} =
+              chunk
+              |> Enum.with_index()
+              |> Enum.map_reduce([], fn {block, idx}, acc ->
+                base = idx * 4
 
-      Enum.each(accepted, fn block ->
-        GenServer.cast(__MODULE__, {:done, Chain.Block.hash(block)})
-      end)
+                {"(?#{base + 1}, ?#{base + 2}, ?#{base + 3}, ?#{base + 4})",
+                 [
+                   BertInt.encode_zstd!(block, @sync_zstd_level),
+                   Chain.Block.number(block),
+                   Chain.Block.parent_hash(block),
+                   Chain.Block.hash(block)
+                   | acc
+                 ]}
+              end)
+
+            Sql.query!(
+              db,
+              "INSERT OR IGNORE INTO blocks (hash, parent_hash, number, data) VALUES " <>
+                Enum.join(placeholders, ","),
+              bind: Enum.reverse(params)
+            )
+          end)
+        end)
+      end
+
+      GenServer.cast(__MODULE__, {:done_batch, all_hashes})
     end)
   end
 
@@ -141,15 +168,43 @@ defmodule Model.SyncSql do
   end
 
   def clean_before(peaknumber) do
-    query!("DELETE FROM blocks WHERE number < ?1", [peaknumber])
+    clean_before_loop(peaknumber)
+  end
+
+  defp clean_before_loop(peaknumber) do
+    deleted =
+      with_transaction(fn db ->
+        Sql.query!(
+          db,
+          "DELETE FROM blocks WHERE rowid IN (SELECT rowid FROM blocks WHERE number < ?1 LIMIT ?2)",
+          bind: [peaknumber, @clean_batch_size]
+        )
+
+        case Sql.query!(db, "SELECT changes() AS deleted", bind: []) do
+          [[deleted: n]] -> n
+          _ -> 0
+        end
+      end)
+
+    if deleted >= @clean_batch_size do
+      clean_before_loop(peaknumber)
+    else
+      :ok
+    end
   end
 
   def free_space() do
-    query!("VACUUM", [])
+    with [[page_count: pages]] <- query!("PRAGMA page_count", []),
+         [[freelist_count: free]] <- query!("PRAGMA freelist_count", []),
+         true <- pages > 0 and pages <= @max_vacuum_pages and free * 2 >= pages do
+      query!("VACUUM", [])
+    else
+      _ -> :skipped
+    end
   end
 
   def handle_call(
-        {:resolve, %{oldest: _oldest, peak: peak}},
+        {:resolve, %{oldest: oldest, peak: peak}},
         _from,
         state = %SyncSql{worker: worker}
       ) do
@@ -159,21 +214,42 @@ defmodule Model.SyncSql do
       :flush_done -> :ok
     end
 
+    peak_num = Chain.Block.number(peak)
+
+    {min_num, max_depth} =
+      case oldest do
+        %Chain.Block{} = oldest_blk ->
+          oldest_num = Chain.Block.number(oldest_blk)
+
+          if is_integer(peak_num) and is_integer(oldest_num) and peak_num >= oldest_num do
+            {max(oldest_num - 1, 0), max(peak_num - oldest_num + 100, 1_000)}
+          else
+            {0, 1_000_000}
+          end
+
+        _ ->
+          {0, 1_000_000}
+      end
+
     ret =
       query!(
         """
-        SELECT hash FROM blocks WHERE hash IN
-        (
-          WITH RECURSIVE parents_of(n) AS (
-          VALUES(?1)
-            UNION SELECT parent_hash FROM blocks, parents_of
-            WHERE blocks.hash=n
-          )
-          SELECT n FROM parents_of
+        WITH RECURSIVE parents_of(n, depth) AS (
+          VALUES(?1, 0)
+          UNION ALL
+          SELECT b.parent_hash, p.depth + 1
+          FROM blocks b
+          INNER JOIN parents_of p ON b.hash = p.n
+          WHERE b.parent_hash IS NOT NULL
+            AND b.number >= ?2
+            AND p.depth < ?3
         )
-        ORDER BY number ASC
+        SELECT b.hash AS hash
+        FROM parents_of p
+        INNER JOIN blocks b ON b.hash = p.n
+        ORDER BY b.number ASC
         """,
-        [Chain.Block.hash(peak)]
+        [Chain.Block.hash(peak), min_num, max_depth]
       )
 
     {:reply, ret, state}
@@ -203,33 +279,109 @@ defmodule Model.SyncSql do
         parent_search_depth =
           @parent_search_depth + rem(Chain.Block.number(block), @parent_search_depth)
 
-        case fetch_ancestor_within_depth(hash, parent_search_depth) do
-          nil ->
-            search_parent_missing_in_db(state, block, hash)
+        cond do
+          Map.has_key?(state.queue, hash) ->
+            top = queue_top(block, state.queue)
+            maybe_walk_db_parent(state, oblock, top, parent_search_depth)
 
-          {ancestor, depth} ->
-            ancestor2 = queue_top(ancestor, state.queue)
+          true ->
+            parent_hash = Chain.Block.parent_hash(block)
+            {has_self?, has_parent?} = db_exists_pair(hash, parent_hash)
 
-            Logger.info(
-              "SyncSql: search_parent query found ancestor: #{Chain.Block.number(ancestor2)}"
-            )
-
-            state =
-              if rem(Chain.Block.number(ancestor2), 1000) == 0 do
-                %{state | cache: Map.put(state.cache, hash, ancestor2)}
-              else
-                state
-              end
-
-            if depth == parent_search_depth do
-              search_parent(state, oblock, ancestor2)
+            if has_self? do
+              walk_db_ancestor(state, oblock, hash, parent_search_depth)
             else
-              {ancestor2, state}
+              search_parent_missing_in_db(
+                state,
+                oblock,
+                block,
+                hash,
+                has_parent?,
+                parent_hash,
+                parent_search_depth
+              )
             end
         end
 
       cached ->
         search_parent(state, oblock, cached)
+    end
+  end
+
+  defp db_exists_pair(hash, nil) do
+    {block_exists_in_db?(hash), false}
+  end
+
+  defp db_exists_pair(hash, parent_hash) do
+    rows = query!("SELECT hash FROM blocks WHERE hash IN (?1, ?2)", [hash, parent_hash])
+    found = MapSet.new(rows, fn [hash: h] -> h end)
+    {MapSet.member?(found, hash), MapSet.member?(found, parent_hash)}
+  end
+
+  defp block_exists_in_db?(nil), do: false
+
+  defp block_exists_in_db?(hash) do
+    case query!("SELECT 1 FROM blocks WHERE hash = ?1 LIMIT 1", [hash]) do
+      [] -> false
+      [_] -> true
+    end
+  end
+
+  defp maybe_walk_db_parent(state, oblock, top, parent_search_depth) do
+    parent_hash = Chain.Block.parent_hash(top)
+
+    if block_exists_in_db?(parent_hash) do
+      walk_db_ancestor(state, oblock, parent_hash, parent_search_depth)
+    else
+      {top, state}
+    end
+  end
+
+  defp walk_db_ancestor(state, oblock, hash, parent_search_depth) do
+    case fetch_ancestor_within_depth(hash, parent_search_depth) do
+      nil ->
+        {oblock, state}
+
+      {ancestor, depth} ->
+        ancestor2 = queue_top(ancestor, state.queue)
+
+        Logger.info(
+          "SyncSql: search_parent query found ancestor: #{Chain.Block.number(ancestor2)}"
+        )
+
+        state =
+          if rem(Chain.Block.number(ancestor2), 1000) == 0 do
+            put_cache(state, hash, ancestor2)
+          else
+            state
+          end
+
+        if depth == parent_search_depth do
+          search_parent(state, oblock, ancestor2)
+        else
+          {ancestor2, state}
+        end
+    end
+  end
+
+  defp put_cache(%SyncSql{cache: cache, cache_order: order, cache_size: size} = state, key, val) do
+    if Map.has_key?(cache, key) do
+      %{state | cache: Map.put(cache, key, val)}
+    else
+      {cache, order, size} =
+        if size >= @max_cache_size do
+          {{:value, old_key}, order} = :queue.out(order)
+          {Map.delete(cache, old_key), order, size - 1}
+        else
+          {cache, order, size}
+        end
+
+      %{
+        state
+        | cache: Map.put(cache, key, val),
+          cache_order: :queue.in(key, order),
+          cache_size: size + 1
+      }
     end
   end
 
@@ -261,42 +413,39 @@ defmodule Model.SyncSql do
     end
   end
 
-  defp search_parent_missing_in_db(state = %SyncSql{queue: queue}, block, hash) do
-    if Map.has_key?(queue, hash) do
-      {queue_top(block, queue), state}
-    else
-      if Chain.Block.miner_signature_valid?(block) do
-        send(state.worker, {:insert_block, block})
-        queue = Map.put(queue, hash, block)
-        {block, %SyncSql{state | queue: queue}}
-      else
-        Logger.warning("SyncSql: rejecting block (#{Chain.Block.sync_wire_reject_reason(block)})")
-        {block, state}
+  defp search_parent_missing_in_db(
+         state = %SyncSql{queue: queue},
+         oblock,
+         block,
+         hash,
+         has_parent?,
+         parent_hash,
+         parent_search_depth
+       ) do
+    if Chain.Block.miner_signature_valid?(block) do
+      send(state.worker, {:insert_block, block})
+      queue = Map.put(queue, hash, block)
+      state = %SyncSql{state | queue: queue}
+      top = queue_top(block, queue)
+
+      cond do
+        top != block ->
+          maybe_walk_db_parent(state, oblock, top, parent_search_depth)
+
+        has_parent? ->
+          walk_db_ancestor(state, oblock, parent_hash, parent_search_depth)
+
+        true ->
+          {top, state}
       end
+    else
+      Logger.warning("SyncSql: rejecting block (#{Chain.Block.sync_wire_reject_reason(block)})")
+      {block, state}
     end
   end
 
   defp purge_invalid_blocks_from_db_and_queue(queue) do
-    rows =
-      query!("SELECT hash, data FROM blocks", [])
-
-    {deleted, _} =
-      Enum.reduce(rows, {0, queue}, fn [hash: hash, data: data], {count, queue} ->
-        block = BertInt.decode!(data)
-
-        if Chain.Block.miner_signature_valid?(block) do
-          {count, queue}
-        else
-          query!("DELETE FROM blocks WHERE hash = ?1", [hash])
-          queue = Map.delete(queue, hash)
-
-          Logger.warning(
-            "SyncSql: purged invalid block (#{Chain.Block.sync_wire_reject_reason(block)})"
-          )
-
-          {count + 1, queue}
-        end
-      end)
+    {deleted, queue} = purge_db_batches(0, 0, queue)
 
     queue =
       Enum.reduce(queue, %{}, fn {hash, block}, acc ->
@@ -312,6 +461,46 @@ defmodule Model.SyncSql do
       end)
 
     {deleted, queue}
+  end
+
+  defp purge_db_batches(last_rowid, deleted_acc, queue) do
+    rows =
+      query!(
+        "SELECT rowid, hash, data FROM blocks WHERE rowid > ?1 ORDER BY rowid ASC LIMIT ?2",
+        [last_rowid, @purge_batch_size]
+      )
+
+    case rows do
+      [] ->
+        {deleted_acc, queue}
+
+      _ ->
+        {next_rowid, invalid_hashes, queue} =
+          Enum.reduce(rows, {last_rowid, [], queue}, fn
+            [rowid: rowid, hash: hash, data: data], {_prev, bad, q} ->
+              block = BertInt.decode!(data)
+
+              if Chain.Block.miner_signature_valid?(block) do
+                {rowid, bad, q}
+              else
+                Logger.warning(
+                  "SyncSql: purged invalid block (#{Chain.Block.sync_wire_reject_reason(block)})"
+                )
+
+                {rowid, [hash | bad], Map.delete(q, hash)}
+              end
+          end)
+
+        if invalid_hashes != [] do
+          with_transaction(fn db ->
+            Enum.each(invalid_hashes, fn hash ->
+              Sql.query!(db, "DELETE FROM blocks WHERE hash = ?1", bind: [hash])
+            end)
+          end)
+        end
+
+        purge_db_batches(next_rowid, deleted_acc + length(invalid_hashes), queue)
+    end
   end
 
   defp queue_top(block, queue) do
@@ -335,17 +524,32 @@ defmodule Model.SyncSql do
 
   def resolve(blocks) do
     GenServer.call(__MODULE__, {:resolve, blocks}, :infinity)
-    |> Stream.map(fn [hash: hash] -> fetch_sync_block(hash) end)
+    |> Stream.map(fn [hash: hash] -> hash end)
+    |> Stream.chunk_every(@resolve_fetch_batch_size)
+    |> Stream.flat_map(&fetch_sync_blocks_batch/1)
     # Cause we select .parent_hash the corresponding data will not be present for the
     # first block
     |> Stream.drop_while(fn block -> block == nil end)
-    # Buffering 100 blocks each
-    |> Stream.chunk_every(100)
-    |> Stream.flat_map(fn chunk -> chunk end)
   end
 
-  defp fetch_sync_block(hash) do
-    case Sql.fetch!(__MODULE__, "SELECT data FROM blocks WHERE hash=?1", [hash]) do
+  defp fetch_sync_blocks_batch([]), do: []
+
+  defp fetch_sync_blocks_batch(hashes) do
+    placeholders =
+      1..length(hashes)
+      |> Enum.map_join(",", fn i -> "?#{i}" end)
+
+    by_hash =
+      query!("SELECT hash, data FROM blocks WHERE hash IN (#{placeholders})", hashes)
+      |> Enum.reduce(%{}, fn [hash: hash, data: data], acc ->
+        Map.put(acc, hash, decode_sync_block(data))
+      end)
+
+    Enum.map(hashes, fn hash -> Map.get(by_hash, hash) end)
+  end
+
+  defp decode_sync_block(binary) do
+    case BertInt.decode!(binary) do
       %Chain.Block{} = block ->
         if Chain.Block.miner_signature_valid?(block) do
           block
