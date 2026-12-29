@@ -25,6 +25,47 @@ defmodule SecurityBertTest do
     end
   end
 
+  test "BertInt.decode!/2 and BertExt.decode!/1 bound ETF tag-80 compressed terms" do
+    valid = :erlang.term_to_binary(%{ok: 1, data: "hello"}, [:compressed])
+    assert BertInt.safe_binary_to_term!(valid, 10_000) == %{ok: 1, data: "hello"}
+    assert BertExt.decode!(valid) == %{ok: 1, data: "hello"}
+
+    bomb = :erlang.term_to_binary(:binary.copy(<<0>>, 10_000_000), [:compressed])
+    assert byte_size(bomb) < 50_000
+
+    assert_raise ArgumentError, ~r/exceeds max size/, fn ->
+      BertInt.decode!(bomb, 100_000)
+    end
+
+    assert_raise ArgumentError, ~r/exceeds max size/, fn ->
+      BertInt.decode!(BertInt.zip(bomb, 7), 100_000)
+    end
+
+    assert_raise ArgumentError, ~r/exceeds max size/, fn ->
+      BertInt.decode!(:ezstd.compress(bomb), 100_000)
+    end
+
+    # Raw tag-80 bomb exceeding default 64 MiB cap
+    huge_bomb = :erlang.term_to_binary(:binary.copy(<<0>>, 70_000_000), [:compressed])
+
+    assert_raise ArgumentError, ~r/exceeds max size/, fn ->
+      BertExt.decode!(huge_bomb)
+    end
+
+    assert_raise ArgumentError, ~r/exceeds max size/, fn ->
+      BertInt.safe_binary_to_term!(huge_bomb)
+    end
+
+    # Nested tag-80 payload
+    inner_tag80 = :erlang.term_to_binary(:binary.copy(<<0>>, 10_000), [:compressed])
+    assert <<131, 80, _::binary>> = inner_tag80
+    nested = <<131, 80, byte_size(inner_tag80)::32, :zlib.compress(inner_tag80)::binary>>
+
+    assert_raise ArgumentError, ~r/nested compressed ETF/, fn ->
+      BertInt.safe_binary_to_term!(nested, 20_000)
+    end
+  end
+
   test "BertInt.decode!/2 rejects zlib decompression bombs" do
     bomb_raw = :binary.copy(<<0>>, 10_000_000)
     bomb_zip = BertInt.zip(:erlang.term_to_binary(bomb_raw), 7)
@@ -60,6 +101,15 @@ defmodule SecurityBertTest do
     assert BertInt.decode!(zstd_enc) == term
   end
 
+  test "BertInt.decode!/1 round-trips 66 MB compressible zstd payload under 64 MiB default" do
+    big_zero = :binary.copy(<<0>>, 66_000_000)
+    enc = :ezstd.compress(:erlang.term_to_binary(big_zero), 11)
+    assert byte_size(enc) < 10_000
+
+    decoded = BertInt.decode!(enc)
+    assert byte_size(decoded) == 66_000_000
+  end
+
   test "BertInt.decode!/1 round-trips multi-chunk structured account maps" do
     for n <- [100, 500, 1_000, 5_000, 14_000] do
       payload = for i <- 1..n, into: %{}, do: {<<i::160>>, {i, i * 10, <<i::256>>}}
@@ -68,39 +118,99 @@ defmodule SecurityBertTest do
     end
   end
 
-  test "BertInt.decode!/2 rejects streaming zstd bomb without FCS header" do
+  test "BertInt.decode!/2 rejects 100 MB no-FCS streaming zstd bomb with bounded memory" do
     cctx = :ezstd.create_compression_context(65_536)
-    c1 = :ezstd.compress_streaming(cctx, :binary.copy(<<0>>, 2_000_000))
-    c2 = :ezstd.compress_streaming_end(cctx, :binary.copy(<<0>>, 2_000_000))
-    bomb = :erlang.iolist_to_binary([c1, c2])
+    zero_chunk = :binary.copy(<<0>>, 5_000_000)
+    parts = for _ <- 1..19, do: :ezstd.compress_streaming(cctx, zero_chunk)
+    tail = :ezstd.compress_streaming_end(cctx, zero_chunk)
+    bomb = :erlang.iolist_to_binary(parts ++ [tail])
 
     # Confirm no Frame_Content_Size in header (fhd == 0)
     assert <<40, 181, 47, 253, 0, _::binary>> = bomb
 
-    assert_raise ArgumentError, ~r/exceeds max size/, fn ->
-      BertInt.decode!(bomb, 1_000_000)
-    end
+    parent = self()
+
+    spawn_link(fn ->
+      :erlang.garbage_collect()
+      before_bin = :erlang.memory(:binary)
+
+      err =
+        try do
+          BertInt.decode!(bomb, 1_000_000)
+          :unexpected_ok
+        rescue
+          e in ArgumentError -> e
+        end
+
+      :erlang.garbage_collect()
+      after_bin = :erlang.memory(:binary)
+      send(parent, {:bomb_result, err, after_bin - before_bin})
+    end)
+
+    assert_receive {:bomb_result, %ArgumentError{message: msg}, delta}, 5_000
+    assert msg =~ "exceeds max size" or msg =~ "zstd decompression failed"
+    assert delta < 2_000_000
+
+    # Also test a no-FCS bomb with small window (windowLog=18) hitting the streaming byte cap
+    cctx2 = :ezstd.create_compression_context(65_536)
+    :ok = :ezstd.set_compression_parameter(cctx2, :zstd_c_window_log, 18)
+    parts2 = for _ <- 1..19, do: :ezstd.compress_streaming(cctx2, zero_chunk)
+    tail2 = :ezstd.compress_streaming_end(cctx2, zero_chunk)
+    small_win_bomb = :erlang.iolist_to_binary(parts2 ++ [tail2])
+
+    parent2 = self()
+
+    spawn_link(fn ->
+      :erlang.garbage_collect()
+      before_bin = :erlang.memory(:binary)
+
+      err =
+        try do
+          BertInt.decode!(small_win_bomb, 1_000_000)
+          :unexpected_ok
+        rescue
+          e in ArgumentError -> e
+        end
+
+      peak_delta = :erlang.memory(:binary) - before_bin
+      send(parent2, {:bomb2_result, err, peak_delta})
+    end)
+
+    assert_receive {:bomb2_result, %ArgumentError{message: msg2}, peak_delta}, 5_000
+    assert msg2 =~ "exceeds max size"
+    assert peak_delta < 4_000_000
   end
 
-  test "BertInt.decode!/2 bounds multi-frame zstd payloads to max_bytes" do
-    # Single chunk with two frames: ezstd stops at frame 1 boundary (never expands frame 2)
-    tiny = :ezstd.compress(:binary.copy(<<0>>, 600_000))
+  test "BertInt.decode!/2 rejects truncated, unclosed, trailing, and multi-frame zstd" do
+    valid_etf = :erlang.term_to_binary(%{ok: 1})
+    valid_frame = :ezstd.compress(valid_etf)
 
-    assert_raise ArgumentError, fn ->
-      BertInt.decode!(tiny <> tiny, 1_000_000)
+    # Valid single frame works
+    assert BertInt.decode!(valid_frame) == %{ok: 1}
+
+    # Truncated frame (last byte removed)
+    truncated = binary_part(valid_frame, 0, byte_size(valid_frame) - 1)
+
+    assert_raise ArgumentError, ~r/truncated zstd/, fn ->
+      BertInt.decode!(truncated)
     end
 
-    # When frame 1 already exceeds max_bytes, FCS pre-check rejects immediately
-    assert_raise ArgumentError, ~r/exceeds max size/, fn ->
-      BertInt.decode!(tiny <> tiny, 500_000)
+    # Unclosed streaming frame (missing end marker & checksum)
+    cctx = :ezstd.create_compression_context(65_536)
+    unclosed = :erlang.iolist_to_binary(:ezstd.compress_streaming(cctx, valid_etf))
+
+    assert_raise ArgumentError, ~r/truncated zstd/, fn ->
+      BertInt.decode!(unclosed)
     end
 
-    # Cross-chunk multi-frame where frame 2 lands at a 64KB boundary is caught by total cap
-    frame1 = :ezstd.compress(:crypto.strong_rand_bytes(70_000))
-    frame2 = :ezstd.compress(:binary.copy(<<0>>, 600_000))
+    # Multi-frame valid ETF concatenation
+    assert_raise ArgumentError, ~r/multi-frame zstd/, fn ->
+      BertInt.decode!(valid_frame <> valid_frame)
+    end
 
-    assert_raise ArgumentError, fn ->
-      BertInt.decode!(frame1 <> frame2, 200_000)
+    # Trailing garbage
+    assert_raise ArgumentError, ~r/trailing bytes/, fn ->
+      BertInt.decode!(valid_frame <> <<0, 1, 2>>)
     end
   end
 
