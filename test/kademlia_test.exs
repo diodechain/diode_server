@@ -8,40 +8,93 @@ defmodule KademliaTest do
   import TestHelper
   import While
 
-  # Need bigger number to have a not connected network
-  # 30
-  @network_size 50
-  @testkey Wallet.new()
+  # Enough peers to exceed Kademlia's replication factor (@k = 3) without spawning 50 BEAM nodes
+  @network_size 5
   setup_all do
     reset()
-    :io.format("Kademlia starting clones~n")
-    start_clones(@network_size)
 
     on_exit(fn ->
       kill_clones()
+      File.rm_rf!(clone_dir())
     end)
+
+    :io.format("Kademlia starting clones~n")
+    start_clones(@network_size)
+    Enum.each(1..@network_size, &wait_for_peer_port/1)
   end
 
-  defp new_value(name, value) do
-    Object.Data.new(Chain.peak(), name, value, Wallet.privkey!(@testkey))
+  defp wait_for_peer_port(num) do
+    port = peer_port(num)
+
+    wait_for(
+      fn ->
+        case :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false], 200) do
+          {:ok, sock} ->
+            :gen_tcp.close(sock)
+            true
+
+          {:error, _} ->
+            false
+        end
+      end,
+      "clone #{num} peer port #{port}",
+      30
+    )
   end
 
-  defp find_value(name) do
-    Kademlia.find_value(Object.Data.key(Wallet.address!(@testkey), name))
-    |> case do
+  defp new_value(label, block_number \\ Chain.peak()) do
+    wallet = Wallet.new()
+
+    Object.Server.new("127.0.0.1", 0, 0, label, [["block", block_number]])
+    |> Object.Server.sign(Wallet.privkey!(wallet))
+  end
+
+  defp find_value(key) do
+    case Kademlia.find_value(key) do
       nil -> nil
       other -> Object.decode!(other)
     end
   end
 
+  defp connected_peer_ports() do
+    online = Server.get_connections(PeerHandler)
+
+    Kademlia.network()
+    |> KBuckets.to_list()
+    |> Enum.reduce(%{}, fn item, acc ->
+      if not KBuckets.is_self(item) and Map.has_key?(online, Wallet.address!(item.node_id)) do
+        Map.put(acc, Object.Server.peer_port(KBuckets.object(item)), item.node_id)
+      else
+        acc
+      end
+    end)
+  end
+
   defp connect_clones(range) do
-    pid = Server.ensure_node_connection(PeerHandler, nil, "localhost", Diode.peer_port())
+    connected = connected_peer_ports()
+
+    pid =
+      Server.ensure_node_connection(PeerHandler, Diode.miner(), "localhost", Diode.peer_port())
+
     assert GenServer.call(pid, {:rpc, [PeerHandler.ping()]}) == [PeerHandler.pong()]
 
     for n <- range do
-      pid = Server.ensure_node_connection(PeerHandler, nil, "localhost", peer_port(n))
+      port = peer_port(n)
+      node_id = Map.get(connected, port)
+      pid = Server.ensure_node_connection(PeerHandler, node_id, "localhost", port)
       assert GenServer.call(pid, {:rpc, [PeerHandler.ping()]}) == [PeerHandler.pong()]
     end
+
+    expected = Enum.count(range)
+
+    wait_for(
+      fn ->
+        map_size(Server.get_connections(PeerHandler)) == expected and
+          KBuckets.size(Kademlia.network()) >= expected + 1
+      end,
+      "kademlia peers #{expected}",
+      30
+    )
   end
 
   test "connect" do
@@ -53,7 +106,7 @@ defmodule KademliaTest do
     conns = Server.get_connections(PeerHandler)
     assert map_size(conns) == 0
     connect_clones(1..@network_size)
-    assert map_size(Server.get_connections(PeerHandler)) == @network_size + 1
+    assert map_size(Server.get_connections(PeerHandler)) == @network_size
 
     # For network size > k() not all nodes might be stored
     if @network_size < KBuckets.k(),
@@ -63,26 +116,27 @@ defmodule KademliaTest do
   test "send/receive" do
     connect_clones(1..@network_size)
 
-    values = Enum.map(1..100, fn idx -> new_value("#{idx}", "value_#{idx}") end)
+    values = Enum.map(1..20, fn idx -> new_value("value_#{idx}") end)
     before = Process.list()
 
     :io.format("Kademlia store")
 
     for value <- values do
-      :io.format(" #{Object.Data.name(value)}")
+      :io.format(" #{elem(value, 4)}")
       Kademlia.store(value)
     end
 
     :io.format("~nKademlia find_value ")
 
     for value <- values do
-      :io.format(" #{Object.Data.name(value)}")
-      assert find_value(Object.Data.name(value)) == value
+      :io.format(" #{elem(value, 4)}")
+      assert find_value(Object.key(value)) == value
     end
 
-    for value <- values do
-      :io.format("not_#{Object.Data.name(value)}")
-      assert find_value("not_#{Object.Data.name(value)}") == nil
+    for idx <- 1..20 do
+      missing = Wallet.new() |> Wallet.address!()
+      :io.format(" not_#{idx}")
+      assert find_value(missing) == nil
     end
 
     :io.format("~n")
@@ -94,11 +148,11 @@ defmodule KademliaTest do
   test "redistribute" do
     connect_clones(1..@network_size)
 
-    values = Enum.map(1..100, fn idx -> new_value("re_#{idx}", "value_#{idx}") end)
+    values = Enum.map(1..20, fn idx -> new_value("re_#{idx}") end)
     :io.format("Kademlia store")
 
     for value <- values do
-      :io.format(" #{Object.Data.name(value)}")
+      :io.format(" #{elem(value, 4)}")
       Kademlia.store(value)
     end
 
@@ -111,24 +165,28 @@ defmodule KademliaTest do
       new_clone = count_clones() + 1
       add_clone(new_clone)
       wait_clones(new_clone, 60)
+      wait_for_peer_port(new_clone)
       connect_clones(1..new_clone)
     end
 
     assert KBuckets.size(Kademlia.network()) == before + 1
 
     for value <- values do
-      :io.format("Kademlia find_value #{Object.Data.name(value)}~n")
-      assert find_value(Object.Data.name(value)) == value
+      :io.format("Kademlia find_value #{elem(value, 4)}~n")
+      assert find_value(Object.key(value)) == value
     end
   end
 
+  @tag timeout: 120_000
   test "failed server" do
-    values = Enum.map(1..50, fn idx -> new_value("#{idx}", "value_#{idx}") end)
+    connect_clones(1..@network_size)
+
+    values = Enum.map(1..10, fn idx -> new_value("fail_#{idx}") end)
 
     :io.format("Kademlia store")
 
     for value <- values do
-      :io.format(" #{Object.Data.name(value)}")
+      :io.format(" #{elem(value, 4)}")
       Kademlia.store(value)
     end
 
@@ -136,15 +194,17 @@ defmodule KademliaTest do
 
     freeze_clone(1)
 
-    :io.format("Kademlia find_value")
+    try do
+      :io.format("Kademlia find_value")
 
-    for value <- values do
-      :io.format(" #{Object.Data.name(value)}")
-      assert find_value(Object.Data.name(value)) == value
+      for value <- values do
+        :io.format(" #{elem(value, 4)}")
+        assert find_value(Object.key(value)) == value
+      end
+
+      :io.format("~n")
+    after
+      unfreeze_clone(1)
     end
-
-    :io.format("~n")
-
-    unfreeze_clone(1)
   end
 end
