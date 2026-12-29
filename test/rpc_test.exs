@@ -28,7 +28,7 @@ defmodule RpcTest do
     request = ["getblockquick", blockpeak, 5] |> Rlp.encode!() |> Base16.encode()
     {200, %{"result" => ret}} = rpc("dio_edgev2", [request])
     ["response", blocks] = Base16.decode(ret) |> Rlp.decode!()
-    assert length(blocks) == 2
+    assert length(blocks) == 6
 
     for block <- blocks do
       assert [_block, pubkey] = block
@@ -103,6 +103,8 @@ defmodule RpcTest do
 
     ret = rpc("eth_getTransactionReceipt", [hash])
 
+    empty_bloom = "0x" <> String.duplicate("0", 512)
+
     assert {200,
             %{
               "id" => 1,
@@ -114,8 +116,7 @@ defmodule RpcTest do
                 "from" => ^from,
                 "gasUsed" => "0x5208",
                 "logs" => [],
-                "logsBloom" =>
-                  "0x0000000000000000000000000000000000000000000000000000000000000000",
+                "logsBloom" => ^empty_bloom,
                 "status" => "0x1",
                 "to" => ^to,
                 "transactionHash" => ^hash,

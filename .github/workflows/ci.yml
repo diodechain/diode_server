@@ -23,7 +23,45 @@ jobs:
         make -C deps/libsecp256k1/
         mix lint
         mix dead_code.check
-        # mix test
+
+  exunit_tests:
+    name: "ExUnit test suite"
+    runs-on: "ubuntu-latest"
+    timeout-minutes: 20
+    steps:
+    - name: Install deps
+      run: sudo apt-get install -y libboost-dev
+
+    - name: Setup elixir
+      uses: erlef/setup-beam@v1
+      with:
+        otp-version: "29.0.5"
+        elixir-version: "1.20.4-otp-29"
+
+    - uses: actions/checkout@v4
+    - run: |
+        mix local.hex --force
+        mix local.rebar --force
+        mix deps.get
+        make -C deps/libsecp256k1/
+        make test/pems/device1_certificate.pem test/pems/device2_certificate.pem
+        MIX_ENV=test mix compile
+    - name: Run per-file isolated ExUnit tests
+      run: |
+        set -euo pipefail
+        for f in test/*_test.exs; do
+          tmpdir=$(mktemp -d)
+          start_s=$(date +%s)
+          echo "=== Running ${f} ==="
+          rc=0
+          MIX_ENV=test DATA_DIR="${tmpdir}/" mix test --max-failures 1 "$f" || rc=$?
+          end_s=$(date +%s)
+          rm -rf "$tmpdir"
+          echo "=== Finished ${f} in $((end_s - start_s))s (rc=${rc}) ==="
+          if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+        done
 
   nif_concurrency_smoke:
     name: "NIF fuzz and stress smoke"

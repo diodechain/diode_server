@@ -14,8 +14,22 @@ end
 
 defmodule TestHelper do
   @delay_clone 10_000
-  @cookie "EXTMP_K66"
   @max_ports 10
+
+  defp cookie() do
+    System.get_env("CLONE_COOKIE") || "EXTMP_#{:os.getpid()}"
+  end
+
+  defp clone_base_port() do
+    case System.get_env("CLONE_PORT_BASE") do
+      nil -> 20_000
+      val -> String.to_integer(val)
+    end
+  end
+
+  def clone_dir() do
+    Diode.data_dir("clones")
+  end
 
   def reset() do
     kill_clones()
@@ -41,19 +55,19 @@ defmodule TestHelper do
   end
 
   def edge2_port(num) do
-    20004 + num * @max_ports
+    clone_base_port() + 4 + num * @max_ports
   end
 
   def peer_port(num) do
-    20001 + num * @max_ports
+    clone_base_port() + 1 + num * @max_ports
   end
 
   def rpc_port(num) do
-    20002 + num * @max_ports
+    clone_base_port() + 2 + num * @max_ports
   end
 
   def rpcs_port(num) do
-    20003 + num * @max_ports
+    clone_base_port() + 3 + num * @max_ports
   end
 
   def name_clone(n) do
@@ -63,9 +77,9 @@ defmodule TestHelper do
 
   def start_clones(number) do
     kill_clones()
-    basedir = File.cwd!() <> "/clones"
+    basedir = clone_dir()
     File.rm_rf!(basedir)
-    File.mkdir!(basedir)
+    File.mkdir_p!(basedir)
 
     for num <- 1..number do
       add_clone(num)
@@ -76,13 +90,13 @@ defmodule TestHelper do
   end
 
   def add_clone(num) do
-    basedir = File.cwd!() <> "/clones"
+    basedir = clone_dir()
     clonedir = "#{basedir}/#{num}/"
-    file = File.open!("#{basedir}/#{num}.log", [:write, :binary])
 
     spawn_link(fn ->
+      file = File.open!("#{basedir}/#{num}.log", [:write, :binary])
       iex = System.find_executable("iex")
-      args = ["--cookie", @cookie, "-S", "mix", "run"]
+      args = ["--cookie", cookie(), "-S", "mix", "run"]
 
       env =
         [
@@ -120,12 +134,15 @@ defmodule TestHelper do
     receive do
       {^port, {:data, msg}} ->
         IO.write(file, msg)
+        clone_loop(port, file)
+
+      {^port, {:exit_status, _status}} ->
+        File.close(file)
 
       msg ->
         :io.format("RECEIVED: ~p~n", [msg])
+        clone_loop(port, file)
     end
-
-    clone_loop(port, file)
   end
 
   def freeze_clone(num) do
@@ -159,17 +176,17 @@ defmodule TestHelper do
 
   def count_clones() do
     if is_macos() do
-      {ret, _} = System.cmd("pgrep", ["-f", @cookie])
+      {ret, _} = System.cmd("pgrep", ["-f", cookie()])
       String.split(ret, "\n", trim: true) |> Enum.count()
     else
-      {ret, _} = System.cmd("pgrep", ["-fc", @cookie])
+      {ret, _} = System.cmd("pgrep", ["-fc", cookie()])
       {count, _} = Integer.parse(ret)
       count
     end
   end
 
   def kill_clones() do
-    System.cmd("pkill", ["-9", "-f", @cookie])
+    System.cmd("pkill", ["-9", "-f", cookie()])
     :ok = wait_clones(0, 60)
   end
 
