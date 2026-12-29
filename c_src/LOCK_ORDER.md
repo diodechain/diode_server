@@ -10,7 +10,6 @@ See also [`SECURITY_REVIEW.md`](SECURITY_REVIEW.md) and [`scripts/cmerkle_parall
 |-------|------|-------|---------|
 | `SharedState::mtx` | `ErlNifMutex` | Per storage / state trie | `Lock(mt)` during COW / storage reads / root hash; destructor `release_merkletree_shared` |
 | `SharedAccountMap::mtx` | `ErlNifMutex` | Per account map | `AccountMapLock` |
-| `GlobalStripePool::s_mtx` | `std::mutex` | Process-global | PreAllocator stripe reuse |
 | `ItemPool` internal | `std::recursive_mutex` | Per SharedState pool | COW / pair allocation |
 | `PreAllocator` internal | `std::recursive_mutex` | Per tree stripe | Pair slab mutation |
 | `stats_mutex` | `ErlNifMutex` | Global | DEBUG stats + `nif_stats_raw` live counters |
@@ -33,7 +32,7 @@ Bare-tree Elixir NIFs (`new` / `insert` / `difference_raw` / `lock` / …) are g
 | `account_map_put/delete` | `AccountMapLock` only; reject if `frozen`; storage arg may be `:keep` / list / `nil` | `:keep` on compact updates `state_trie` via cached storage root (no materialize) |
 | `account_map_difference_full` | `DualAccountMapLock` → if `state_trie` `SharedState*` equal return `[]` → else `SharedStateLock` on both tries → leaf symmetric difference → snapshot candidates → release map lock → per-candidate storage diffs + roots (6-tuple) | Dirty CPU; never hold map lock across `build_storage_diff_list` |
 | `account_map_apply_difference` | `AccountMapLock` → reject if `frozen` → storage/field writes (`write_storage_slot` → `make_writeable_locked`) | Dirty CPU |
-| Insert / COW (internal) | Tree lock → ItemPool / PreAllocator / stripe pool | Same-thread nesting |
+| Insert / COW (internal) | Tree lock → ItemPool / PreAllocator | Same-thread nesting |
 
 ## Deadlock scenario registry
 
@@ -70,7 +69,7 @@ Bare-tree Elixir NIFs (`new` / `insert` / `difference_raw` / `lock` / …) are g
 | ID | Scenario | Covered by |
 |----|----------|------------|
 | D-E1 | Concurrent clone+storage_put on COW SharedState | P13 + TSan |
-| D-E3 | Parallel map discard + stripe pool | P12, P16 |
+| D-E3 | Parallel map discard + PreAllocator destroy | P12, P16 |
 | D-E4 | Nested ItemPool lock in `fork_for_write` | By design (recursive) |
 
 ### F. Refcount / UAF masquerading as deadlock

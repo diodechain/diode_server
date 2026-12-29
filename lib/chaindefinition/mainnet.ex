@@ -32,7 +32,8 @@ defmodule ChainDefinition.Mainnet do
       min_transaction_fee: true,
       allow_contract_override: false,
       # changed:
-      double_spend_delegatecall: false
+      double_spend_delegatecall: false,
+      stake_finality_blocks: 175_200
     }
   end
 
@@ -46,7 +47,8 @@ defmodule ChainDefinition.Mainnet do
       min_transaction_fee: true,
       double_spend_delegatecall: true,
       # changed:
-      allow_contract_override: false
+      allow_contract_override: false,
+      stake_finality_blocks: 175_200
     }
   end
 
@@ -60,7 +62,8 @@ defmodule ChainDefinition.Mainnet do
       # changed:
       block_reward_position: :last,
       chain_id: 15,
-      min_transaction_fee: true
+      min_transaction_fee: true,
+      stake_finality_blocks: 175_200
     }
   end
 
@@ -74,7 +77,8 @@ defmodule ChainDefinition.Mainnet do
       allow_contract_override: true,
       double_spend_delegatecall: true,
       # changed:
-      get_block_hash_limit: 131_072
+      get_block_hash_limit: 131_072,
+      stake_finality_blocks: 175_200
     }
   end
 
@@ -88,7 +92,8 @@ defmodule ChainDefinition.Mainnet do
       allow_contract_override: true,
       double_spend_delegatecall: true,
       # changed:
-      min_diversity: 1
+      min_diversity: 1,
+      stake_finality_blocks: 175_200
     }
   end
 
@@ -101,7 +106,8 @@ defmodule ChainDefinition.Mainnet do
       chain_id: 41043,
       min_diversity: 0,
       allow_contract_override: true,
-      double_spend_delegatecall: true
+      double_spend_delegatecall: true,
+      stake_finality_blocks: 175_200
     }
   end
 
