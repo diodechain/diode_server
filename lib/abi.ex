@@ -181,7 +181,7 @@ defmodule ABI do
 
   def encode("(" <> tuple_def, values) do
     len = byte_size(tuple_def) - 1
-    <<tuple_def::binary-size(len), ")">> = tuple_def
+    <<tuple_def::binary-size(^len), ")">> = tuple_def
 
     types =
       String.split(tuple_def, ",")

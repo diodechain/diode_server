@@ -2,7 +2,6 @@
 # Copyright 2021-2024 Diode
 # Licensed under the Diode License, Version 1.1
 defmodule Network.Handler do
-  require Record
   @callback ssl_options([]) :: []
   @callback do_init() :: any()
   @callback on_nodeid(any()) :: any()

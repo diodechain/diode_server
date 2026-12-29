@@ -22,7 +22,7 @@ defmodule KBuckets do
 
   defimpl String.Chars, for: Item do
     def to_string(item) do
-      String.Chars.to_string(Map.from_struct(item))
+      inspect(Map.from_struct(item))
     end
   end
 
@@ -208,10 +208,10 @@ defmodule KBuckets do
 
     {far, near} =
       case key do
-        <<^prefix::bitstring-size(x), @zero::bitstring, _::bitstring>> ->
+        <<^prefix::bitstring-size(^x), @zero::bitstring, _::bitstring>> ->
           {one, zero}
 
-        <<^prefix::bitstring-size(x), @one::bitstring, _::bitstring>> ->
+        <<^prefix::bitstring-size(^x), @one::bitstring, _::bitstring>> ->
           {zero, one}
       end
 
@@ -314,10 +314,10 @@ defmodule KBuckets do
     x = bit_size(prefix)
 
     case key do
-      <<^prefix::bitstring-size(x), @zero::bitstring, _::bitstring>> ->
+      <<^prefix::bitstring-size(^x), @zero::bitstring, _::bitstring>> ->
         {:node, prefix, update_bucket(zero, key, fun), one}
 
-      <<^prefix::bitstring-size(x), @one::bitstring, _::bitstring>> ->
+      <<^prefix::bitstring-size(^x), @one::bitstring, _::bitstring>> ->
         {:node, prefix, zero, update_bucket(one, key, fun)}
     end
   end

@@ -139,11 +139,3 @@ defmodule Wallet do
     <<r::big-unsigned-size(256), s::big-unsigned-size(256), v>>
   end
 end
-
-defimpl Inspect, for: Wallet do
-  import Inspect.Algebra
-
-  def inspect(wallet, _opts) do
-    concat(["#Wallet<", Wallet.printable(wallet), ">"])
-  end
-end

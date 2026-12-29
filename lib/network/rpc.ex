@@ -2,7 +2,6 @@
 # Copyright 2021-2024 Diode
 # Licensed under the Diode License, Version 1.1
 defmodule Network.Rpc do
-  require Logger
   alias Chain.BlockCache, as: Block
   alias Chain.{Account, Transaction, State}
   alias Model.ChainSql
