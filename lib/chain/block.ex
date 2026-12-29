@@ -391,7 +391,7 @@ defmodule Chain.Block do
         if parent == nil do
           1
         else
-          Contract.Registry.miner_value(0, BlockCache.miner(block), parent)
+          Contract.Registry.miner_staked_value(BlockCache.miner(block), parent)
           |> div(Shell.ether(1000))
           |> max(1)
           |> min(50)

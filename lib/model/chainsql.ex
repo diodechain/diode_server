@@ -42,24 +42,34 @@ defmodule Model.ChainSql do
       GenServer.cast(__MODULE__, cmd)
     end
 
+    @write_batch_size 64
+    @write_buffer_high_water 128
+
     def submit_new_block(block) do
       Ets.put(__MODULE__, Block.hash(block), block)
 
-      if Ets.size(__MODULE__) > 24 or ChainSql.is_jumpblock(block) do
-        IO.puts("block write buffer pause")
-        GenServer.call(__MODULE__, {:submit, {:hash, Block.hash(block)}}, :infinity)
-      else
-        task =
-          spawn(fn ->
-            Process.link(Process.whereis(__MODULE__))
-            ret = ChainSql.prepare_state(block)
+      cond do
+        ChainSql.is_jumpblock(block) ->
+          IO.puts("block write buffer pause")
+          GenServer.call(__MODULE__, {:submit_and_flush, {:hash, Block.hash(block)}}, :infinity)
 
-            receive do
-              :fetch -> send(__MODULE__, {self(), ret})
-            end
-          end)
+        Ets.size(__MODULE__) > @write_buffer_high_water ->
+          IO.puts("block write buffer pause")
+          GenServer.call(__MODULE__, {:submit, {:hash, Block.hash(block)}}, :infinity)
 
-        cast({:submit, {:task, Block.hash(block), task}})
+        true ->
+          task =
+            spawn(fn ->
+              Process.link(Process.whereis(__MODULE__))
+              encoded_state = ChainSql.prepare_state(block)
+              encoded_data = ChainSql.prepare_data(block)
+
+              receive do
+                :fetch -> send(__MODULE__, {self(), encoded_state, encoded_data})
+              end
+            end)
+
+          cast({:submit, {:task, Block.hash(block), task}})
       end
     end
 
@@ -100,13 +110,20 @@ defmodule Model.ChainSql do
     def init(state = %Writer{}) do
       # After a Writer crash, drop orphaned {:num, _} pending-number entries (which
       # cannot be replayed without their block_ref and would otherwise deadlock
-      # wait_for_done/0 and serve stale hashes forever) and re-queue pending blocks.
-      for key <- Ets.keys(__MODULE__) do
-        case key do
-          {:num, _number} -> Ets.remove(__MODULE__, key)
-          hash -> GenServer.cast(self(), {:submit, {:hash, hash}})
-        end
-      end
+      # wait_for_done/0 and serve stale hashes forever) and re-queue pending blocks in
+      # ascending block number order so jumpblocks precede their descendants.
+      {nums, hashes} = Enum.split_with(Ets.keys(__MODULE__), &match?({:num, _}, &1))
+      Enum.each(nums, &Ets.remove(__MODULE__, &1))
+
+      hashes
+      |> Enum.map(fn hash -> {hash, peek(hash)} end)
+      |> Enum.sort_by(fn
+        {_hash, %Block{} = block} -> Block.number(block)
+        {_hash, _} -> 0
+      end)
+      |> Enum.each(fn {hash, _block} ->
+        GenServer.cast(self(), {:submit, {:hash, hash}})
+      end)
 
       {:ok, db} = Sql.start_database(Db.Default)
       {:ok, %Writer{state | db: db}, {:continue, :prepare}}
@@ -129,12 +146,20 @@ defmodule Model.ChainSql do
       {:reply, :ok, write(%Writer{state | blocks: :queue.in(block, blocks)})}
     end
 
+    def handle_call({:submit_and_flush, block}, _from, state = %Writer{blocks: blocks}) do
+      {:reply, :ok, flush_all(%Writer{state | blocks: :queue.in(block, blocks)})}
+    end
+
     def handle_call(:wait_for_done, _from, state = %Writer{blocks: blocks}) do
       if :queue.is_empty(blocks) do
         {:reply, :ok, state}
       else
         {:reply, :more, write(state)}
       end
+    end
+
+    defp flush_all(%Writer{blocks: blocks} = state) do
+      if :queue.is_empty(blocks), do: state, else: state |> write() |> flush_all()
     end
 
     @impl true
@@ -148,55 +173,77 @@ defmodule Model.ChainSql do
     end
 
     defp write(state = %Writer{blocks: blocks, db: db}) do
-      case :queue.out(blocks) do
-        {:empty, _} ->
-          state
+      if :queue.is_empty(blocks) do
+        state
+      else
+        {batch_q, rest} =
+          if :queue.len(blocks) > @write_batch_size,
+            do: :queue.split(@write_batch_size, blocks),
+            else: {blocks, :queue.new()}
 
-        {{:value, a}, rest} ->
-          do_write({db, a})
-          GenServer.cast(self(), :write)
-          %Writer{state | blocks: rest}
-      end
-    end
+        prepared =
+          Enum.map(:queue.to_list(batch_q), fn
+            {:task, hash, task} ->
+              case peek(hash) do
+                nil ->
+                  :skip
 
-    defp do_write({db, {:num, block_ref}}) do
-      [hash, number] = BlockProcess.fetch(block_ref, [:hash, :number])
-      ChainSql.do_put_block_number(db, block_ref)
+                block ->
+                  send(task, :fetch)
 
-      if Ets.lookup(__MODULE__, {:num, number}) == hash do
-        Ets.remove(__MODULE__, {:num, number})
-      end
-    end
+                  receive do
+                    {^task, encoded_state, encoded_data} ->
+                      {:new_block, block, encoded_state, encoded_data}
+                  end
+              end
 
-    defp do_write({db, {:hash, hash}}) do
-      case peek(hash) do
-        nil ->
-          IO.puts("skipping re-write of block #{Base16.encode(hash)}")
+            {:hash, hash} ->
+              case peek(hash) do
+                nil ->
+                  :skip
 
-        block ->
-          # IO.puts("writing block #{Base16.encode(hash)}")
-          ChainSql.do_put_new_block(db, block)
-          Ets.remove(__MODULE__, Block.hash(block))
-          GenServer.cast(self(), :write)
-      end
-    end
+                block ->
+                  {:new_block, block, ChainSql.prepare_state(block), ChainSql.prepare_data(block)}
+              end
 
-    defp do_write({db, {:task, hash, task}}) do
-      case peek(hash) do
-        nil ->
-          IO.puts("skipping re-write of block #{Base16.encode(hash)}")
+            {:num, block_ref} ->
+              [hash, number] = BlockProcess.fetch(block_ref, [:hash, :number])
+              {:num, hash, number}
+          end)
 
-        block ->
-          # IO.puts("writing block #{Base16.encode(hash)}")
-          send(task, :fetch)
+        {inserted_hashes, written_nums} =
+          Sql.with_transaction(db, fn tx_db ->
+            Enum.reduce(prepared, {[], []}, fn
+              {:num, hash, number}, {hashes, nums} ->
+                Sql.query!(tx_db, "UPDATE blocks SET number = ?2 WHERE hash = ?1",
+                  bind: [hash, number]
+                )
 
-          receive do
-            {^task, encoded_state} ->
-              ChainSql.do_put_new_block(db, block, encoded_state)
+                {hashes, [{number, hash} | nums]}
+
+              {:new_block, block, encoded_state, encoded_data}, {hashes, nums} ->
+                ChainSql.do_put_new_block_in_tx(tx_db, block, encoded_state, encoded_data)
+                {[Block.hash(block) | hashes], nums}
+
+              :skip, acc ->
+                acc
+            end)
+          end)
+
+        Enum.each(inserted_hashes, fn hash -> Ets.remove(__MODULE__, hash) end)
+
+        # Clear pending {:num, number} markers only if they still point at the written hash
+        Enum.each(written_nums, fn {number, hash} ->
+          if Ets.lookup(__MODULE__, {:num, number}) == hash do
+            Ets.remove(__MODULE__, {:num, number})
           end
+        end)
 
-          Ets.remove(__MODULE__, Block.hash(block))
+        if not :queue.is_empty(rest) do
           GenServer.cast(self(), :write)
+        end
+
+        %Writer{state | blocks: rest}
       end
     end
   end
@@ -335,32 +382,52 @@ defmodule Model.ChainSql do
 
   def do_put_new_block(db, block, encoded_state \\ nil) do
     encoded_state = encoded_state || prepare_state(block)
+    encoded_data = prepare_data(block)
 
     with_transaction(
       db,
-      fn db ->
-        query(
-          db,
-          "INSERT OR FAIL INTO blocks (hash, parent, miner, data, state) VALUES(?1, ?2, ?3, ?4, ?5)",
-          bind: [
-            Block.hash(block),
-            Block.parent_hash(block),
-            Block.miner(block) |> Wallet.pubkey!(),
-            Block.strip_state(block) |> BertInt.encode_zstd!(3),
-            encoded_state
-          ]
-        )
-        |> case do
-          {:ok, _some} ->
-            put_transactions(db, block)
-            true
-
-          {:error, _some} ->
-            false
-        end
-      end
+      fn tx_db -> do_put_new_block_in_tx(tx_db, block, encoded_state, encoded_data) end
     )
   end
+
+  def do_put_new_block_in_tx(db, block, encoded_state, encoded_data \\ nil) do
+    encoded_data = encoded_data || prepare_data(block)
+
+    query(
+      db,
+      "INSERT OR FAIL INTO blocks (hash, parent, miner, data, state) VALUES(?1, ?2, ?3, ?4, ?5)",
+      bind: [
+        Block.hash(block),
+        Block.parent_hash(block),
+        Block.miner(block) |> Wallet.pubkey!(),
+        encoded_data,
+        encoded_state
+      ]
+    )
+    |> case do
+      {:ok, _some} ->
+        put_transactions(db, block)
+        true
+
+      {:error, reason} ->
+        if constraint_error?(reason) do
+          false
+        else
+          raise "ChainSql.do_put_new_block_in_tx failed: #{inspect(reason)}"
+        end
+    end
+  end
+
+  defp constraint_error?({:constraint, _}), do: true
+
+  defp constraint_error?({:sqlite_error, msg}) when is_list(msg) or is_binary(msg) do
+    msg
+    |> to_string()
+    |> String.downcase()
+    |> String.contains?("constraint")
+  end
+
+  defp constraint_error?(_), do: false
 
   @spec put_block(Chain.Block.t()) :: Chain.Block.t()
   def put_block(block) do
@@ -740,7 +807,13 @@ defmodule Model.ChainSql do
           x -> nr - x + 1
         end
 
-      [prev_hash, prev_state] = BlockProcess.fetch(prev, [:hash, :state])
+      prev_hash = Chain.blockhash(prev)
+
+      prev_state =
+        case Writer.peek(prev_hash) do
+          %Block{header: %{state_hash: %Chain.State{} = s}} -> s
+          _ -> BlockProcess.fetch_state(prev_hash)
+        end
 
       {prev_hash, Chain.State.difference(prev_state, state)}
       |> BertInt.encode_zstd!(level)
