@@ -17,10 +17,6 @@ defmodule ProcessLru do
     name
   end
 
-  def destroy(name) do
-    Process.delete({__MODULE__, name})
-  end
-
   def put(name, key, value) do
     do_put(map(name), name, key, value)
   end
@@ -80,10 +76,6 @@ defmodule ProcessLru do
   def size(name) do
     total_size = map_size(map(name))
     div(total_size - 1, 2)
-  end
-
-  def to_list(name) do
-    for {{:key, key}, value, _n} <- Map.to_list(map(name)), do: {key, value}
   end
 
   defp map(name) do

@@ -7,10 +7,6 @@ defmodule Contract.Registry do
     as needed by the inner workings of the chain
   """
 
-  def miner_value_slot(key, blockRef), do: value_slot(5, key, blockRef)
-
-  def contract_value_slot(key, blockRef), do: value_slot(6, key, blockRef)
-
   @doc """
   Fast direct storage read matching `MinerValue(0, address)` without invoking the EVM.
   Respects the chain's stake finality window (`struct Value { uint256 value; uint256 block; uint256 total; }`).
@@ -57,36 +53,6 @@ defmodule Contract.Registry do
     end)
   end
 
-  defp value_slot(base, key, blockRef) do
-    registry = Diode.registry_address()
-
-    BlockProcess.with_state(blockRef, fn state ->
-      slot = hash_slot_binary(base, key)
-
-      staked_a =
-        state
-        |> Chain.State.storage_value(registry, slot)
-        |> :binary.decode_unsigned()
-
-      staked_b =
-        state
-        |> Chain.State.storage_value(registry, slot |> badd(2))
-        |> :binary.decode_unsigned()
-
-      unstaked_a =
-        state
-        |> Chain.State.storage_value(registry, slot |> badd(3))
-        |> :binary.decode_unsigned()
-
-      unstaked_b =
-        state
-        |> Chain.State.storage_value(registry, slot |> badd(5))
-        |> :binary.decode_unsigned()
-
-      {staked_a + staked_b, unstaked_a + unstaked_b}
-    end)
-  end
-
   def hash_slot_binary(hash_slot, key) do
     key = Hash.to_bytes32(key)
     base = Hash.to_bytes32(hash_slot)
@@ -106,33 +72,9 @@ defmodule Contract.Registry do
     |> :binary.decode_unsigned()
   end
 
-  @spec fleet_value(0 | 1 | 2 | 3, <<_::160>> | Wallet.t(), any()) :: non_neg_integer
-  def fleet_value(type, address, blockRef) when type >= 0 and type <= 3 do
-    call("ContractValue", ["uint8", "address"], [type, address], blockRef)
-    |> :binary.decode_unsigned()
-  end
-
   @spec min_transaction_fee(any()) :: non_neg_integer
   def min_transaction_fee(blockRef) do
     call("MinTransactionFee", [], [], blockRef)
-    |> :binary.decode_unsigned()
-  end
-
-  @spec epoch(any()) :: non_neg_integer
-  def epoch(blockRef) do
-    call("Epoch", [], [], blockRef)
-    |> :binary.decode_unsigned()
-  end
-
-  @spec fee(any()) :: non_neg_integer
-  def fee(blockRef) do
-    call("Fee", [], [], blockRef)
-    |> :binary.decode_unsigned()
-  end
-
-  @spec fee_pool(any()) :: non_neg_integer
-  def fee_pool(blockRef) do
-    call("FeePool", [], [], blockRef)
     |> :binary.decode_unsigned()
   end
 

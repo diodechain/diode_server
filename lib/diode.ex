@@ -284,26 +284,6 @@ defmodule Diode do
     get_env("DATA_DIR", File.cwd!() <> "/data_" <> Atom.to_string(env()) <> "/") <> file
   end
 
-  def host() do
-    get_env("HOST", fn ->
-      {:ok, interfaces} = :inet.getif()
-      ips = Enum.map(interfaces, fn {ip, _b, _m} -> ip end)
-
-      {a, b, c, d} =
-        Enum.find(ips, hd(ips), fn ip ->
-          case ip do
-            {127, _, _, _} -> false
-            {10, _, _, _} -> false
-            {192, 168, _, _} -> false
-            {172, b, _, _} when b >= 16 and b < 32 -> false
-            _ -> true
-          end
-        end)
-
-      "#{a}.#{b}.#{c}.#{d}"
-    end)
-  end
-
   @spec rpc_port() :: integer()
   def rpc_port() do
     get_env_int("RPC_PORT", 3834)
@@ -380,8 +360,6 @@ defmodule Diode do
         :normal
     end
   end
-
-  def self(), do: self(host())
 
   def self(hostname) do
     Object.Server.new(hostname, hd(edge2_ports()), peer_port(), version(), [

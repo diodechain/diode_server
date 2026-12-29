@@ -24,10 +24,6 @@ defmodule Kademlia do
     GenServer.start_link(__MODULE__, :ok, name: __MODULE__, hibernate_after: 5_000)
   end
 
-  def ping(node_id) do
-    rpc(find_node(node_id), [PeerHandler.ping()])
-  end
-
   @doc """
     broadcast is used to broadcast self generated blocks/transactions through the network
   """

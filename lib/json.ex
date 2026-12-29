@@ -2,11 +2,6 @@
 # Copyright 2021-2024 Diode
 # Licensed under the Diode License, Version 1.1
 defmodule Json do
-  def encode!(object, conv \\ []) do
-    prepare!(object, conv)
-    |> Poison.encode!()
-  end
-
   def prepare!(object, conv \\ []) do
     do_encode(object, conv_validate(conv))
   end

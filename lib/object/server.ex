@@ -70,10 +70,6 @@ defmodule Object.Server do
     elem(serv, 3)
   end
 
-  def version(serv) do
-    elem(serv, 4)
-  end
-
   def extra(serv) do
     if tuple_size(serv) > 5 do
       elem(serv, 5)

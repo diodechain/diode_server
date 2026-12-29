@@ -125,13 +125,6 @@ defmodule Chain do
     15
   end
 
-  def epoch() do
-    case :persistent_term.get(:epoch, nil) do
-      nil -> with_peak(&Block.epoch/1)
-      num -> num
-    end
-  end
-
   def epoch_length() do
     if Diode.dev_mode?() do
       4
@@ -193,12 +186,6 @@ defmodule Chain do
       true -> BlockProcess.with_block(hash, &Block.number/1)
       nr when is_integer(nr) -> nr
     end
-  end
-
-  # returns all blocks from the current peak
-  @spec blocks() :: Enumerable.t()
-  def blocks() do
-    blocks(peak_hash())
   end
 
   # returns all blocks from the given hash
@@ -615,18 +602,6 @@ defmodule Chain do
         else
           false
         end
-    end
-  end
-
-  def throttle_sync(register \\ false, msg \\ "Syncing") do
-    # For better resource usage we only let one process sync at full
-    # throttle
-
-    if is_active_sync(register) do
-      :io.format("#{msg} ...~n")
-    else
-      :io.format("#{msg} (background worker) ...~n")
-      Process.sleep(30_000)
     end
   end
 

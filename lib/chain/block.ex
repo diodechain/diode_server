@@ -451,14 +451,6 @@ defmodule Chain.Block do
     end)
   end
 
-  def clone(%Block{header: %Header{state_hash: state_hash}} = block) when is_binary(state_hash) do
-    block
-  end
-
-  def clone(%Block{header: %Header{state_hash: state_hash} = hdr} = block) do
-    %{block | header: %{hdr | state_hash: Chain.State.clone(state_hash)}}
-  end
-
   def append_transaction(%Block{transactions: txs, receipts: rcpts} = block, tx, trace? \\ false) do
     state = state(block)
 
@@ -662,23 +654,6 @@ defmodule Chain.Block do
     number
   end
 
-  @spec gas_price(Chain.Block.t()) :: non_neg_integer()
-  def gas_price(%Block{} = block) do
-    price =
-      Enum.reduce(transactions(block), nil, fn tx, price ->
-        if price == nil or price > Transaction.gas_price(tx) do
-          Transaction.gas_price(tx)
-        else
-          price
-        end
-      end)
-
-    case price do
-      nil -> 0
-      _ -> price
-    end
-  end
-
   def epoch(%Block{} = block) do
     div(number(block), Chain.epoch_length())
     # Contract.Registry.epoch(block)
@@ -716,11 +691,6 @@ defmodule Chain.Block do
     end
   end
 
-  @spec transaction_out(Chain.Block.t(), Chain.Transaction.t()) :: binary() | nil
-  def transaction_out(%Block{} = block, %Transaction{} = tx) do
-    transaction_receipt(block, tx).evmout
-  end
-
   def logs(%Block{} = block) do
     Enum.zip([transactions(block), receipts(block)])
     |> Enum.map(fn {tx, rcpt} ->
@@ -745,21 +715,6 @@ defmodule Chain.Block do
     |> Enum.map(fn {log, idx} ->
       Map.put(log, "logIndex", idx)
     end)
-  end
-
-  @spec set_nonce(Chain.Block.t(), integer()) :: Chain.Block.t()
-  def set_nonce(%Block{header: header} = block, nonce) do
-    %{block | header: %{header | nonce: nonce}}
-  end
-
-  @spec increment_nonce(Chain.Block.t(), integer()) :: Chain.Block.t()
-  def increment_nonce(%Block{} = block, n \\ 1) do
-    set_nonce(block, nonce(block) + n)
-  end
-
-  @spec set_timestamp(Chain.Block.t(), integer()) :: Chain.Block.t()
-  def set_timestamp(%Block{header: header} = block, timestamp) do
-    %{block | header: %{header | timestamp: timestamp}}
   end
 
   @doc """
