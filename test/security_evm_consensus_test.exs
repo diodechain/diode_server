@@ -221,14 +221,26 @@ defmodule SecurityEvmConsensusTest do
     assert pubkey == Wallet.pubkey!(wallet)
   end
 
-  test "Block.miner_signature_valid?/1 enforces 65-byte non-zero compact signature with recid in 0..3" do
-    for sig <- [nil, <<>>, <<1>>, <<0::520>>, <<9, 0::512>>, <<4, 1::512>>] do
+  test "Block.miner_signature_valid?/1 enforces recoverable compact signatures and reject reason handles non-binary" do
+    for sig <- [
+          nil,
+          <<>>,
+          <<1>>,
+          <<0::520>>,
+          <<1::520>>,
+          <<9, 0::512>>,
+          <<4, 1::512>>,
+          <<0, :binary.copy(<<0xFF>>, 64)::binary>>,
+          123,
+          :bad
+        ] do
       blk = %Block{
         coinbase: nil,
         header: %Chain.Header{number: 100, miner_signature: sig, block_hash: <<1::256>>}
       }
 
       refute Block.miner_signature_valid?(blk)
+      assert is_binary(Block.sync_wire_reject_reason(blk))
     end
 
     wallet = Wallet.new()
@@ -236,12 +248,5 @@ defmodule SecurityEvmConsensusTest do
 
     signed_block = %Block{coinbase: nil, header: signed_header}
     assert Block.miner_signature_valid?(signed_block)
-
-    good = %Block{
-      coinbase: nil,
-      header: %Chain.Header{number: 100, miner_signature: <<1::520>>, block_hash: <<1::256>>}
-    }
-
-    assert Block.miner_signature_valid?(good)
   end
 end
