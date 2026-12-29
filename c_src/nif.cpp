@@ -33,6 +33,7 @@ static ErlNifResourceType *merkletree_type = NULL;
 static ErlNifResourceType *accountmap_type = NULL;
 static ErlNifMutex *stats_mutex = NULL;
 static uint256_t empty_code_hash;
+static uint256_t empty_storage_root;
 static ERL_NIF_TERM make_atom(ErlNifEnv *env, const char *atom_name);
 static ERL_NIF_TERM make_binary(ErlNifEnv *env, uint8_t *data, size_t size);
 static volatile int shared_states = 0;
@@ -197,7 +198,7 @@ struct hash<uint160_t> {
 }
 
 struct StorageSlot {
-    bin_t key;
+    uint256_t key;
     uint256_t value;
 };
 
@@ -706,11 +707,11 @@ static void make_writeable_locked(merkletree *mt)
 static bool decode_storage_slot(const ErlNifBinary &key_binary,
         const ErlNifBinary &value_binary, StorageSlot &out)
 {
-    if (value_binary.size != 32) {
+    if (key_binary.size != 32 || value_binary.size != 32) {
         return false;
     }
-    out.key.assign(key_binary.data, key_binary.data + key_binary.size);
-    out.value = (char*)value_binary.data;
+    memcpy(out.key.value, key_binary.data, 32);
+    memcpy(out.value.value, value_binary.data, 32);
     return true;
 }
 
@@ -721,7 +722,7 @@ static bool insert_binary_pair(Tree &tree, const ErlNifBinary &key_binary,
     if (!decode_storage_slot(key_binary, value_binary, slot)) {
         return false;
     }
-    key_scratch = slot.key;
+    key_scratch.assign(slot.key.value, slot.key.value + 32);
     tree.insert_item(key_scratch, slot.value);
     return true;
 }
@@ -966,7 +967,7 @@ static void update_state_trie_for_entry(SharedAccountMap *shared, const uint160_
             }
             root_override = &storage_root;
         } else {
-            materialize_storage(entry);
+            root_override = &empty_storage_root;
         }
     }
     uint256_t account_hash;
@@ -1089,8 +1090,7 @@ account_map_put(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         keep_meta = true;
     } else if (term_is_nil(env, storage_term) ||
                (enif_is_list(env, storage_term) && enif_is_empty_list(env, storage_term))) {
-        storage = alloc_merkletree_resource();
-        allocated = true;
+        storage = nullptr;
     } else if (enif_is_list(env, storage_term)) {
         storage = storage_from_kv_list(env, storage_term);
         if (storage == nullptr) return enif_make_badarg(env);
@@ -1233,8 +1233,10 @@ static merkletree *materialize_storage(AccountEntry &entry)
     merkletree *mt = alloc_merkletree_resource();
     {
         Lock lock(mt);
+        bin_t key_scratch;
         for (auto &slot : entry.compact_storage->slots) {
-            mt->shared_state->tree.insert_item(slot.key, slot.value);
+            key_scratch.assign(slot.key.value, slot.key.value + 32);
+            mt->shared_state->tree.insert_item(key_scratch, slot.value);
         }
     }
     entry.storage = mt;
@@ -1251,8 +1253,7 @@ static bool storage_root_hash_for_entry(ErlNifEnv *env, const AccountEntry &entr
         return true;
     }
     if (!entry.compact_storage || entry.compact_storage->slots.empty()) {
-        Lock lock(empty_storage_tree);
-        out = empty_storage_tree->shared_state->tree.root_hash();
+        out = empty_storage_root;
         if (entry.compact_storage) {
             entry.compact_storage->root_hash = out;
             entry.compact_storage->has_root = true;
@@ -1264,10 +1265,12 @@ static bool storage_root_hash_for_entry(ErlNifEnv *env, const AccountEntry &entr
         return true;
     }
     Tree temp;
+    bin_t key_scratch;
     size_t i = 0;
     for (auto &slot : entry.compact_storage->slots) {
         i++;
-        temp.insert_item(slot.key, slot.value);
+        key_scratch.assign(slot.key.value, slot.key.value + 32);
+        temp.insert_item(key_scratch, slot.value);
         nif_loop_progress(env, progress_base + i);
     }
     out = temp.root_hash();
@@ -1315,6 +1318,9 @@ static bool entries_equal(ErlNifEnv *env, const AccountEntry &a, const AccountEn
 {
     if (a.nonce != b.nonce || a.balance != b.balance || a.code != b.code) {
         return false;
+    }
+    if (a.storage == nullptr && !a.compact_storage && b.storage == nullptr && !b.compact_storage) {
+        return true;
     }
     if (a.storage != nullptr && b.storage != nullptr &&
         a.storage->shared_state == b.storage->shared_state) {
@@ -1365,8 +1371,10 @@ static merkletree *storage_for_diff_side(DiffAccountSide &side, merkletree **tem
     *temp_out = mt;
     {
         Lock lock(mt);
+        bin_t key_scratch;
         for (auto &slot : side.compact_storage->slots) {
-            mt->shared_state->tree.insert_item(slot.key, slot.value);
+            key_scratch.assign(slot.key.value, slot.key.value + 32);
+            mt->shared_state->tree.insert_item(key_scratch, slot.value);
         }
     }
     return mt;
@@ -1629,9 +1637,7 @@ static AccountEntry &ensure_account_entry(SharedAccountMap *shared, const uint16
     auto it = shared->accounts.find(addr);
     if (it == shared->accounts.end()) {
         AccountEntry entry;
-        entry.storage = alloc_merkletree_resource();
-        keep_storage_in_map(entry.storage);
-        enif_release_resource(entry.storage);
+        // Leave storage nullptr (represents empty trie without allocating SharedState/mutex/Tree).
         shared->accounts[addr] = std::move(entry);
         return shared->accounts[addr];
     }
@@ -1852,6 +1858,17 @@ account_map_storage_put_map(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     return argv[0];
 }
 
+static bool lookup_compact_slot(const CompactStorage &cs, const uint8_t key[32], uint256_t &out)
+{
+    for (const auto &slot : cs.slots) {
+        if (memcmp(slot.key.value, key, 32) == 0) {
+            out = slot.value;
+            return true;
+        }
+    }
+    return false;
+}
+
 static ERL_NIF_TERM
 account_map_storage_get_helper(ErlNifEnv *env, accountmap *am, const uint160_t &addr,
         const ErlNifBinary &key_binary)
@@ -1861,9 +1878,21 @@ account_map_storage_get_helper(ErlNifEnv *env, accountmap *am, const uint160_t &
         return make_atom(env, "nil");
     }
 
-    merkletree *mt = materialize_storage(it->second);
+    AccountEntry &entry = it->second;
+    if (entry.storage == nullptr) {
+        if (!entry.compact_storage || entry.compact_storage->slots.empty()) {
+            return make_atom(env, "nil");
+        }
+        uint256_t value;
+        if (!lookup_compact_slot(*entry.compact_storage, key_binary.data, value) ||
+            value.is_null()) {
+            return make_atom(env, "nil");
+        }
+        return make_binary(env, value.data(), 32);
+    }
+
     bin_t key(key_binary.data, key_binary.data + key_binary.size);
-    uint256_t value = read_storage_slot(mt, key);
+    uint256_t value = read_storage_slot(entry.storage, key);
     if (value.is_null()) {
         return make_atom(env, "nil");
     }
@@ -1875,18 +1904,39 @@ account_map_storage_get_range_helper(ErlNifEnv *env, accountmap *am, const uint1
         const ErlNifBinary &key_binary, unsigned count)
 {
     auto it = am->shared->accounts.find(addr);
-    if (it == am->shared->accounts.end()) {
-        return enif_make_list(env, 0);
-    }
-
-    merkletree *mt = materialize_storage(it->second);
-    bin_t key(key_binary.data, key_binary.data + key_binary.size);
-
     std::vector<RangeEntry> entries(count);
-    size_t n;
-    {
-        Lock tree_lock(mt);
-        n = get_range_entries(mt->shared_state->tree, key, count, entries.data());
+    size_t n = 0;
+
+    if (it == am->shared->accounts.end() ||
+        (it->second.storage == nullptr &&
+         (!it->second.compact_storage || it->second.compact_storage->slots.empty()))) {
+        uint8_t key_bytes[32];
+        memcpy(key_bytes, key_binary.data, 32);
+        for (size_t i = 0; i < count; i++) {
+            entries[n].key.assign(key_bytes, key_bytes + 32);
+            entries[n].value = uint256_t();
+            n++;
+            if (i + 1 < count && !uint256_increment(key_bytes)) {
+                break;
+            }
+        }
+    } else if (it->second.storage == nullptr) {
+        uint8_t key_bytes[32];
+        memcpy(key_bytes, key_binary.data, 32);
+        const CompactStorage &cs = *it->second.compact_storage;
+        for (size_t i = 0; i < count; i++) {
+            entries[n].key.assign(key_bytes, key_bytes + 32);
+            uint256_t value;
+            entries[n].value = lookup_compact_slot(cs, key_bytes, value) ? value : uint256_t();
+            n++;
+            if (i + 1 < count && !uint256_increment(key_bytes)) {
+                break;
+            }
+        }
+    } else {
+        bin_t key(key_binary.data, key_binary.data + key_binary.size);
+        Lock tree_lock(it->second.storage);
+        n = get_range_entries(it->second.storage->shared_state->tree, key, count, entries.data());
     }
 
     ERL_NIF_TERM list = enif_make_list(env, 0);
@@ -1908,12 +1958,31 @@ account_map_storage_to_list_helper(ErlNifEnv *env, accountmap *am, const uint160
         return enif_make_list(env, 0);
     }
 
-    merkletree *mt = materialize_storage(it->second);
+    AccountEntry &entry = it->second;
     ERL_NIF_TERM list = enif_make_list(env, 0);
     size_t i = 0;
+
+    if (entry.storage == nullptr) {
+        if (!entry.compact_storage || entry.compact_storage->slots.empty()) {
+            return list;
+        }
+        for (auto &slot : entry.compact_storage->slots) {
+            if (slot.value.is_null()) {
+                continue;
+            }
+            i++;
+            ERL_NIF_TERM key_term = make_binary(env, slot.key.data(), 32);
+            ERL_NIF_TERM value_term = make_binary(env, slot.value.data(), 32);
+            ERL_NIF_TERM tuple = enif_make_tuple2(env, key_term, value_term);
+            list = enif_make_list_cell(env, tuple, list);
+            nif_loop_progress(env, i);
+        }
+        return list;
+    }
+
     {
-        Lock tree_lock(mt);
-        mt->shared_state->tree.each([&](pair_t &pair) {
+        Lock tree_lock(entry.storage);
+        entry.storage->shared_state->tree.each([&](pair_t &pair) {
             i++;
             ERL_NIF_TERM key_term = make_binary(env, pair.key.data(), pair.key.size());
             ERL_NIF_TERM value_term = make_binary(env, pair.value.data(), 32);
@@ -1933,9 +2002,22 @@ account_map_storage_size_helper(ErlNifEnv *env, accountmap *am, const uint160_t 
         return enif_make_uint(env, 0);
     }
 
-    merkletree *mt = materialize_storage(it->second);
-    Lock tree_lock(mt);
-    return enif_make_uint(env, (unsigned)mt->shared_state->tree.size());
+    AccountEntry &entry = it->second;
+    if (entry.storage == nullptr) {
+        if (!entry.compact_storage) {
+            return enif_make_uint(env, 0);
+        }
+        unsigned count = 0;
+        for (auto &slot : entry.compact_storage->slots) {
+            if (!slot.value.is_null()) {
+                count++;
+            }
+        }
+        return enif_make_uint(env, count);
+    }
+
+    Lock tree_lock(entry.storage);
+    return enif_make_uint(env, (unsigned)entry.storage->shared_state->tree.size());
 }
 
 static ERL_NIF_TERM
@@ -2010,18 +2092,22 @@ account_map_storage_roots(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     }
 
     // Compact: never materialize solely to read roots; build a temp tree when needed.
-    if (entry.compact_storage && entry.compact_storage->slots.empty()) {
-        uint256_t root;
-        storage_root_hash_for_entry(env, entry, root, 0);
+    if (!entry.compact_storage || entry.compact_storage->slots.empty()) {
+        if (entry.compact_storage) {
+            uint256_t root;
+            storage_root_hash_for_entry(env, entry, root, 0);
+        }
         Lock tree_lock(empty_storage_tree);
         return make_tree_roots_blob(env, empty_storage_tree->shared_state->tree);
     }
     if (entry.compact_storage) {
         Tree temp;
+        bin_t key_scratch;
         size_t i = 0;
         for (auto &slot : entry.compact_storage->slots) {
             i++;
-            temp.insert_item(slot.key, slot.value);
+            key_scratch.assign(slot.key.value, slot.key.value + 32);
+            temp.insert_item(key_scratch, slot.value);
             nif_loop_progress(env, i);
         }
         if (!entry.compact_storage->has_root) {
@@ -2031,9 +2117,8 @@ account_map_storage_roots(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         return make_tree_roots_blob(env, temp);
     }
 
-    merkletree *mt = materialize_storage(entry);
-    Lock tree_lock(mt);
-    return make_tree_roots_blob(env, mt->shared_state->tree);
+    Lock tree_lock(empty_storage_tree);
+    return make_tree_roots_blob(env, empty_storage_tree->shared_state->tree);
 }
 
 static ERL_NIF_TERM
@@ -2058,17 +2143,26 @@ account_map_proof(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     ErlNifBinary key_binary;
     if (!enif_inspect_binary(env, argv[2], &key_binary)) return enif_make_badarg(env);
 
-    merkletree *mt;
-    auto it = am->shared->accounts.find(addr);
-    if (it == am->shared->accounts.end()) {
-        mt = empty_storage_tree;
-    } else {
-        mt = materialize_storage(it->second);
-    }
-
     bin_t key(key_binary.data, key_binary.data + key_binary.size);
-    Lock tree_lock(mt);
-    proof_t proof = mt->shared_state->tree.get_proofs(key);
+    proof_t proof;
+    auto it = am->shared->accounts.find(addr);
+    if (it == am->shared->accounts.end() ||
+        (it->second.storage == nullptr &&
+         (!it->second.compact_storage || it->second.compact_storage->slots.empty()))) {
+        Lock tree_lock(empty_storage_tree);
+        proof = empty_storage_tree->shared_state->tree.get_proofs(key);
+    } else if (it->second.storage != nullptr) {
+        Lock tree_lock(it->second.storage);
+        proof = it->second.storage->shared_state->tree.get_proofs(key);
+    } else {
+        Tree temp;
+        bin_t key_scratch;
+        for (auto &slot : it->second.compact_storage->slots) {
+            key_scratch.assign(slot.key.value, slot.key.value + 32);
+            temp.insert_item(key_scratch, slot.value);
+        }
+        proof = temp.get_proofs(key);
+    }
     return make_proof(env, proof);
 }
 
@@ -2316,7 +2410,7 @@ static bool build_compact_storage_items(ErlNifEnv *env, const AccountEntry &entr
         size_t i = 0;
         for (auto &slot : entry.compact_storage->slots) {
             i++;
-            ERL_NIF_TERM key_term = make_binary(env, (uint8_t *)slot.key.data(), slot.key.size());
+            ERL_NIF_TERM key_term = make_binary(env, slot.key.data(), 32);
             ERL_NIF_TERM value_term = make_binary(env, slot.value.data(), 32);
             ERL_NIF_TERM new_map;
             if (!enif_make_map_put(env, out_map, key_term, value_term, &new_map)) {
@@ -2555,6 +2649,10 @@ on_load(ErlNifEnv* env, void** /*priv*/, ERL_NIF_TERM /*info*/)
     sha((const uint8_t*)"", 0, empty_code_hash.value);
     empty_storage_tree = alloc_merkletree_resource();
     enif_keep_resource(empty_storage_tree);
+    {
+        Lock lock(empty_storage_tree);
+        empty_storage_root = empty_storage_tree->shared_state->tree.root_hash();
+    }
     return 0;
 }
 
