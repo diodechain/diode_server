@@ -93,6 +93,9 @@ defmodule Network.PeerHandler do
       :ok ->
         {:noreply, %{state | blocks: nil, random_blocks: 0}}
 
+      :busy ->
+        {:noreply, state}
+
       <<block_hash::binary-size(32)>> ->
         if blocks == nil or
              Chain.Block.number(blocks.peak) <=
@@ -117,6 +120,7 @@ defmodule Network.PeerHandler do
         end
 
       err ->
+        release_active_sync(self())
         log(state, "received invalid blocks: #{inspect(err)}")
         {:noreply, %{state | blocks: nil, random_blocks: 0}}
     end
@@ -327,15 +331,17 @@ defmodule Network.PeerHandler do
       # Actual syncing
       prev_oldest = get_in(state, [:blocks, :oldest])
 
-      Enum.reduce_while(blocks, {"ok", state, false}, fn block, {_, state, hit_known?} ->
+      Enum.reduce_while(blocks, {"ok", state, false}, fn block, {_, state, last_valid_known?} ->
         case handle_msg([@publish, block], state) do
           {response, state} ->
             known? =
-              hit_known? or
-                (is_struct(block, Chain.Block) and
+              if is_struct(block, Chain.Block) and
                    Chain.Block.miner_signature_valid?(block) and
-                   not Chain.block_by_hash?(Chain.Block.hash(block)) and
-                   Chain.block_by_hash?(Chain.Block.parent_hash(block)))
+                   not Chain.block_by_hash?(Chain.Block.hash(block)) do
+                Chain.block_by_hash?(Chain.Block.parent_hash(block))
+              else
+                last_valid_known?
+              end
 
             {:cont, {response, state, known?}}
 
@@ -344,13 +350,13 @@ defmodule Network.PeerHandler do
         end
       end)
       |> case do
-        {response, state, hit_known?} ->
+        {response, state, last_valid_known?} ->
           cond do
             state.blocks == nil or state.blocks.oldest == prev_oldest ->
               {[@response, @publish, "ok"], state}
 
             match?([@response, @publish, "missing_parent", _], response) or state.job != nil or
-                hit_known? ->
+                last_valid_known? ->
               {response, state}
 
             not Chain.block_by_hash?(Block.parent_hash(state.blocks.oldest)) ->
@@ -388,26 +394,27 @@ defmodule Network.PeerHandler do
   end
 
   defp handle_msg([@response, @publish, "missing_parent", parent_hash], state) do
-    parents = build_sync_batch(Chain.blocks(parent_hash), sync_batch_bytes())
+    case :queue.out(state.calls) do
+      {:empty, _rest} ->
+        {:noreply, state}
 
-    case parents do
-      [] ->
-        # Responding to initial call, removing it from the stack
-        # e.g. from kademlia.ex `GenServer.cast(pid, {:rpc, msg})`
-        err = :io_lib.format("missing_parent ~p but there is no such parent", [parent_hash])
-        :io.format("~s~n", [err])
-        respond(state, err)
+      {{:value, call}, rest} ->
+        parents = build_sync_batch(Chain.blocks(parent_hash), sync_batch_bytes())
 
-      _other ->
-        # Re-queue at the tail to match the strictly FIFO TLS wire protocol:
-        # any entries remaining in `rest` were already sent before `parents`.
-        calls =
-          case :queue.out(state.calls) do
-            {{:value, call}, rest} -> :queue.in(call, rest)
-            {:empty, rest} -> rest
-          end
+        case parents do
+          [] ->
+            # Responding to initial call, removing it from the stack
+            # e.g. from kademlia.ex `GenServer.cast(pid, {:rpc, msg})`
+            err = :io_lib.format("missing_parent ~p but there is no such parent", [parent_hash])
+            :io.format("~s~n", [err])
+            respond(state, err)
 
-        ssl_send(%{state | calls: calls}, [@publish, parents])
+          _other ->
+            # Re-queue at the tail to match the strictly FIFO TLS wire protocol:
+            # any entries remaining in `rest` were already sent before `parents`.
+            calls = :queue.in(call, rest)
+            ssl_send(%{state | calls: calls}, [@publish, parents])
+        end
     end
   end
 
@@ -527,18 +534,24 @@ defmodule Network.PeerHandler do
       job =
         spawn_monitor(fn ->
           ret =
-            try do
-              Process.register(self(), :active_sync_job)
-              count = Model.SyncSql.count(blocks)
-              validate_fast? = count > 100
-              log(state, "Importing #{count} blocks fastmode=#{validate_fast?}")
+            if register_active_sync_job() do
+              try do
+                count = Model.SyncSql.count(blocks)
+                validate_fast? = count > 100
+                log(state, "Importing #{count} blocks fastmode=#{validate_fast?}")
 
-              Stream.concat([block], Model.SyncSql.resolve(blocks))
-              |> Chain.import_blocks(validate_fast?)
-            catch
-              kind, reason ->
-                release_active_sync(me)
-                {:error, {kind, reason}}
+                Stream.concat([block], Model.SyncSql.resolve(blocks))
+                |> Chain.import_blocks(validate_fast?)
+              catch
+                kind, reason ->
+                  unregister_active_sync_job()
+                  release_active_sync(me)
+                  {:error, {kind, reason}}
+              after
+                unregister_active_sync_job()
+              end
+            else
+              :busy
             end
 
           GenServer.cast(me, {:sync_done, ret})
@@ -547,6 +560,23 @@ defmodule Network.PeerHandler do
       {[@response, @publish, "ok"], %{state | job: job}}
     else
       {[@response, @publish, "ok"], state}
+    end
+  end
+
+  defp register_active_sync_job() do
+    Process.register(self(), :active_sync_job)
+    true
+  rescue
+    ArgumentError -> false
+  end
+
+  defp unregister_active_sync_job() do
+    if Process.whereis(:active_sync_job) == self() do
+      try do
+        Process.unregister(:active_sync_job)
+      rescue
+        ArgumentError -> :ok
+      end
     end
   end
 

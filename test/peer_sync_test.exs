@@ -174,16 +174,28 @@ defmodule PeerSyncTest do
     [peer_pid] = Map.values(Network.Server.get_connections(:"peer_sync_test_srv_#{port}"))
     wait_until(fn -> :queue.is_empty(:sys.get_state(peer_pid).calls) end)
 
-    # Send unsolicited missing_parent with an empty calls queue
+    # Ensure we have a mined block >= 1 (valid miner signature) so build_sync_batch would return non-empty
+    parent_blk =
+      case Chain.with_peak(& &1) do
+        b when b.header.number >= 1 ->
+          b
+
+        _ ->
+          Chain.Worker.work()
+          Chain.with_peak(& &1)
+      end
+
+    # Send unsolicited missing_parent with an empty calls queue: must send NOTHING
     :ok =
       :ssl.send(
         sock,
-        BertInt.encode!([:response, :publish, "missing_parent", Chain.genesis_hash()], 1)
+        BertInt.encode!([:response, :publish, "missing_parent", Block.hash(parent_blk)], 1)
       )
 
-    # Connection stays alive and replies [:response, :ping, :pong]
+    # Connection stays alive, emits zero outbound publish bytes, and replies [:response, :ping, :pong]
     :ok = :ssl.send(sock, BertInt.encode!([:ping], 1))
     assert recv_msg!(sock) == [:response, :ping, :pong]
+    assert :queue.is_empty(:sys.get_state(peer_pid).calls)
   end
 
   test "F1: missing_parent preserves FIFO ordering for pipelined RPC calls" do
@@ -301,6 +313,108 @@ defmodule PeerSyncTest do
 
     :ok = :ssl.send(sock, BertInt.encode!([:publish, [b10, b1_known_parent]], 1))
     assert recv_msg!(sock) == [:response, :publish, "ok"]
+  end
+
+  test "F5: sync job crash after registering :active_sync_job releases :active_sync and publishes syncing=false" do
+    PubSub.subscribe(:rpc)
+
+    on_exit(fn ->
+      for name <- [:active_sync, :active_sync_job] do
+        if pid = Process.whereis(name) do
+          if pid == self(), do: Process.unregister(name)
+        end
+      end
+    end)
+
+    {port, server_pid} = start_loopback_peer_server()
+
+    on_exit(fn ->
+      Process.exit(server_pid, :kill)
+    end)
+
+    sock = loopback_peer_connect(port)
+    on_exit(fn -> :ssl.close(sock) end)
+
+    recv_hello!(sock)
+    _recv_peak = recv_msg!(sock)
+
+    # Send a block whose parent is genesis (known) with invalid blocks map / raising import:
+    # We directly trigger handle_block with a valid parent and poisoned blocks struct via state,
+    # using a fake peer GenServer state through handle_cast / send? Easier: send a block whose
+    # parent is genesis with `state.blocks = :invalid_struct` so Model.SyncSql.count/1 raises
+    # inside the spawned job after Process.register(self(), :active_sync_job).
+    [peer_pid] = Map.values(Network.Server.get_connections(:"peer_sync_test_srv_#{port}"))
+
+    :sys.replace_state(peer_pid, fn s ->
+      %{s | blocks: :corrupt_blocks_to_trigger_job_raise}
+    end)
+
+    b1 = make_block(1, :crypto.hash(:sha256, "f5_b1"), Chain.genesis_hash())
+    :ok = :ssl.send(sock, BertInt.encode!([:publish, b1], 1))
+    assert recv_msg!(sock) == [:response, :publish, "ok"]
+
+    wait_until(fn ->
+      s = :sys.get_state(peer_pid)
+      s.job == nil and Process.whereis(:active_sync_job) == nil
+    end)
+
+    assert Process.whereis(:active_sync) == nil
+    assert Process.whereis(:active_sync_job) == nil
+    assert_receive {:rpc, :syncing, false}, 1_000
+  end
+
+  test "F7: known-parent block earlier in batch does not suppress missing_parent for later orphan" do
+    job_holder =
+      spawn(fn ->
+        Process.register(self(), :active_sync_job)
+        receive do: (:release -> :ok)
+      end)
+
+    on_exit(fn ->
+      send(job_holder, :release)
+      Process.sleep(10)
+    end)
+
+    wait_until(fn -> Process.whereis(:active_sync_job) == job_holder end)
+
+    {port, server_pid} = start_loopback_peer_server()
+
+    on_exit(fn ->
+      Process.exit(server_pid, :kill)
+    end)
+
+    sock = loopback_peer_connect(port)
+    on_exit(fn -> :ssl.close(sock) end)
+
+    recv_hello!(sock)
+    _recv_peak = recv_msg!(sock)
+
+    b200_known = make_block(200, :crypto.hash(:sha256, "f7_200"), Chain.genesis_hash())
+
+    b199_orphan =
+      make_block(199, :crypto.hash(:sha256, "f7_199"), :crypto.hash(:sha256, "f7_198"))
+
+    b198_bad =
+      make_block(198, :crypto.hash(:sha256, "f7_198"), :crypto.hash(:sha256, "f7_197"), nil)
+
+    :ok = :ssl.send(sock, BertInt.encode!([:publish, [b200_known, b199_orphan, b198_bad]], 1))
+    expected_parent = Block.parent_hash(b199_orphan)
+    assert [:response, :publish, "missing_parent", ^expected_parent] = recv_msg!(sock)
+  end
+
+  test "F8: sync_done(:busy) clears job without dropping state.blocks" do
+    blocks = %{peak: :p, oldest: :o}
+
+    state = %{
+      blocks: blocks,
+      job: {self(), make_ref()},
+      random_blocks: 3
+    }
+
+    assert {:noreply, next} = PeerHandler.handle_cast({:sync_done, :busy}, state)
+    assert next.job == nil
+    assert next.blocks == blocks
+    assert next.random_blocks == 3
   end
 
   defp wait_until(fun) do
