@@ -32,22 +32,39 @@ defmodule Stats do
   end
 
   def tc(metric, fun) do
-    {_time, ret} = tc!(metric, fun)
-    ret
+    case :persistent_term.get(@key, 0) do
+      n when is_integer(n) and n > 0 ->
+        {_time, ret} = tc_enabled(metric, fun)
+        ret
+
+      _ ->
+        fun.()
+    end
   end
 
   def tc!(metric, fun) do
-    if :persistent_term.get(@key, nil) do
-      parent = Process.get(__MODULE__, "")
-      name = "#{parent}/#{metric}"
-      Process.put(__MODULE__, name)
+    case :persistent_term.get(@key, 0) do
+      n when is_integer(n) and n > 0 -> tc_enabled(metric, fun)
+      _ -> {0, fun.()}
+    end
+  end
+
+  defp tc_enabled(metric, fun) do
+    parent = Process.get(__MODULE__)
+    name = "#{parent || ""}/#{metric}"
+    Process.put(__MODULE__, name)
+
+    try do
       {time, ret} = :timer.tc(fun)
       incr("#{name}_time", time)
       incr("#{name}_cnt")
-      Process.put(__MODULE__, parent)
       {time, ret}
-    else
-      {0, fun.()}
+    after
+      if parent == nil do
+        Process.delete(__MODULE__)
+      else
+        Process.put(__MODULE__, parent)
+      end
     end
   end
 
