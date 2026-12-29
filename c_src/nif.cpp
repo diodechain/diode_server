@@ -15,6 +15,7 @@ extern "C" {
 #include <cstring>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -203,11 +204,30 @@ struct StorageSlot {
 };
 
 struct CompactStorage {
+    // Kept sorted ascending by key, deduplicated (last-write-wins), with zero values dropped.
     std::vector<StorageSlot> slots;
     // Cached storage root; filled on uncompact seed or first hash. Writes materialize
     // into a live trie and drop this shared_ptr (parent clones keep a valid cache).
+    // Leaf mutex guards root_hash/has_root across cloned SharedAccountMaps.
+    mutable std::mutex root_mtx;
     mutable uint256_t root_hash;
     mutable bool has_root = false;
+
+    CompactStorage() = default;
+    CompactStorage(const CompactStorage &other) : slots(other.slots) {
+        std::lock_guard<std::mutex> lock(other.root_mtx);
+        root_hash = other.root_hash;
+        has_root = other.has_root;
+    }
+    CompactStorage &operator=(const CompactStorage &other) {
+        if (this != &other) {
+            std::scoped_lock lock(root_mtx, other.root_mtx);
+            slots = other.slots;
+            root_hash = other.root_hash;
+            has_root = other.has_root;
+        }
+        return *this;
+    }
 };
 
 struct AccountEntry {
@@ -279,6 +299,7 @@ static void __attribute__((unused)) invalidate_compact_root(AccountEntry &entry)
         return;
     }
     ensure_unique_compact(entry);
+    std::lock_guard<std::mutex> lock(entry.compact_storage->root_mtx);
     entry.compact_storage->has_root = false;
 }
 
@@ -1255,14 +1276,18 @@ static bool storage_root_hash_for_entry(ErlNifEnv *env, const AccountEntry &entr
     if (!entry.compact_storage || entry.compact_storage->slots.empty()) {
         out = empty_storage_root;
         if (entry.compact_storage) {
+            std::lock_guard<std::mutex> rlock(entry.compact_storage->root_mtx);
             entry.compact_storage->root_hash = out;
             entry.compact_storage->has_root = true;
         }
         return true;
     }
-    if (entry.compact_storage->has_root) {
-        out = entry.compact_storage->root_hash;
-        return true;
+    {
+        std::lock_guard<std::mutex> rlock(entry.compact_storage->root_mtx);
+        if (entry.compact_storage->has_root) {
+            out = entry.compact_storage->root_hash;
+            return true;
+        }
     }
     Tree temp;
     bin_t key_scratch;
@@ -1274,8 +1299,11 @@ static bool storage_root_hash_for_entry(ErlNifEnv *env, const AccountEntry &entr
         nif_loop_progress(env, progress_base + i);
     }
     out = temp.root_hash();
-    entry.compact_storage->root_hash = out;
-    entry.compact_storage->has_root = true;
+    {
+        std::lock_guard<std::mutex> rlock(entry.compact_storage->root_mtx);
+        entry.compact_storage->root_hash = out;
+        entry.compact_storage->has_root = true;
+    }
     return true;
 }
 
@@ -1858,13 +1886,48 @@ account_map_storage_put_map(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     return argv[0];
 }
 
+static void normalize_compact_slots(std::vector<StorageSlot> &slots)
+{
+    if (slots.empty()) {
+        return;
+    }
+    // Stable sort keeps last-write-wins order for duplicate keys from legacy slot lists.
+    std::stable_sort(slots.begin(), slots.end(), [](const StorageSlot &a, const StorageSlot &b) {
+        return memcmp(a.key.value, b.key.value, 32) < 0;
+    });
+    size_t out = 0;
+    for (size_t i = 0; i < slots.size(); i++) {
+        // Keep only the last entry for each equal-key run.
+        if (i + 1 < slots.size() && memcmp(slots[i].key.value, slots[i + 1].key.value, 32) == 0) {
+            continue;
+        }
+        // Drop zero tombstones to match Tree::insert_path delete semantics.
+        if (slots[i].value.is_null()) {
+            continue;
+        }
+        if (out != i) {
+            slots[out] = slots[i];
+        }
+        out++;
+    }
+    slots.resize(out);
+}
+
+static size_t lower_bound_compact_slot(const CompactStorage &cs, const uint8_t key[32])
+{
+    auto it = std::lower_bound(cs.slots.begin(), cs.slots.end(), key,
+            [](const StorageSlot &slot, const uint8_t k[32]) {
+                return memcmp(slot.key.value, k, 32) < 0;
+            });
+    return static_cast<size_t>(it - cs.slots.begin());
+}
+
 static bool lookup_compact_slot(const CompactStorage &cs, const uint8_t key[32], uint256_t &out)
 {
-    for (const auto &slot : cs.slots) {
-        if (memcmp(slot.key.value, key, 32) == 0) {
-            out = slot.value;
-            return true;
-        }
+    size_t idx = lower_bound_compact_slot(cs, key);
+    if (idx < cs.slots.size() && memcmp(cs.slots[idx].key.value, key, 32) == 0) {
+        out = cs.slots[idx].value;
+        return true;
     }
     return false;
 }
@@ -1924,11 +1987,20 @@ account_map_storage_get_range_helper(ErlNifEnv *env, accountmap *am, const uint1
         uint8_t key_bytes[32];
         memcpy(key_bytes, key_binary.data, 32);
         const CompactStorage &cs = *it->second.compact_storage;
+        size_t idx = lower_bound_compact_slot(cs, key_bytes);
         for (size_t i = 0; i < count; i++) {
             entries[n].key.assign(key_bytes, key_bytes + 32);
-            uint256_t value;
-            entries[n].value = lookup_compact_slot(cs, key_bytes, value) ? value : uint256_t();
+            while (idx < cs.slots.size() && memcmp(cs.slots[idx].key.value, key_bytes, 32) < 0) {
+                idx++;
+            }
+            if (idx < cs.slots.size() && memcmp(cs.slots[idx].key.value, key_bytes, 32) == 0) {
+                entries[n].value = cs.slots[idx].value;
+                idx++;
+            } else {
+                entries[n].value = uint256_t();
+            }
             n++;
+            nif_loop_progress(env, i + 1);
             if (i + 1 < count && !uint256_increment(key_bytes)) {
                 break;
             }
@@ -2007,13 +2079,8 @@ account_map_storage_size_helper(ErlNifEnv *env, accountmap *am, const uint160_t 
         if (!entry.compact_storage) {
             return enif_make_uint(env, 0);
         }
-        unsigned count = 0;
-        for (auto &slot : entry.compact_storage->slots) {
-            if (!slot.value.is_null()) {
-                count++;
-            }
-        }
-        return enif_make_uint(env, count);
+        // slots is normalized (sorted, deduplicated, zero tombstones removed).
+        return enif_make_uint(env, (unsigned)entry.compact_storage->slots.size());
     }
 
     Lock tree_lock(entry.storage);
@@ -2100,25 +2167,24 @@ account_map_storage_roots(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         Lock tree_lock(empty_storage_tree);
         return make_tree_roots_blob(env, empty_storage_tree->shared_state->tree);
     }
-    if (entry.compact_storage) {
-        Tree temp;
-        bin_t key_scratch;
-        size_t i = 0;
-        for (auto &slot : entry.compact_storage->slots) {
-            i++;
-            key_scratch.assign(slot.key.value, slot.key.value + 32);
-            temp.insert_item(key_scratch, slot.value);
-            nif_loop_progress(env, i);
-        }
+    Tree temp;
+    bin_t key_scratch;
+    size_t i = 0;
+    for (auto &slot : entry.compact_storage->slots) {
+        i++;
+        key_scratch.assign(slot.key.value, slot.key.value + 32);
+        temp.insert_item(key_scratch, slot.value);
+        nif_loop_progress(env, i);
+    }
+    uint256_t computed_root = temp.root_hash();
+    {
+        std::lock_guard<std::mutex> rlock(entry.compact_storage->root_mtx);
         if (!entry.compact_storage->has_root) {
-            entry.compact_storage->root_hash = temp.root_hash();
+            entry.compact_storage->root_hash = computed_root;
             entry.compact_storage->has_root = true;
         }
-        return make_tree_roots_blob(env, temp);
     }
-
-    Lock tree_lock(empty_storage_tree);
-    return make_tree_roots_blob(env, empty_storage_tree->shared_state->tree);
+    return make_tree_roots_blob(env, temp);
 }
 
 static ERL_NIF_TERM
@@ -2157,9 +2223,12 @@ account_map_proof(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     } else {
         Tree temp;
         bin_t key_scratch;
+        size_t i = 0;
         for (auto &slot : it->second.compact_storage->slots) {
+            i++;
             key_scratch.assign(slot.key.value, slot.key.value + 32);
             temp.insert_item(key_scratch, slot.value);
+            nif_loop_progress(env, i);
         }
         proof = temp.get_proofs(key);
     }
@@ -2237,6 +2306,7 @@ static bool parse_compact_storage(ErlNifEnv *env, ERL_NIF_TERM storage_term,
                 enif_map_iterator_next(env, &iter);
             }
             enif_map_iterator_destroy(env, &iter);
+            normalize_compact_slots(entry.compact_storage->slots);
             return true;
         }
     }
@@ -2261,6 +2331,7 @@ static bool parse_compact_storage(ErlNifEnv *env, ERL_NIF_TERM storage_term,
             }
             entry.compact_storage->slots.push_back(std::move(slot));
         }
+        normalize_compact_slots(entry.compact_storage->slots);
         return true;
     }
 
@@ -2579,6 +2650,7 @@ account_map_uncompact_state(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
             }
 
             if (parsed.has_compact_root_hash && parsed.entry.compact_storage) {
+                std::lock_guard<std::mutex> rlock(parsed.entry.compact_storage->root_mtx);
                 parsed.entry.compact_storage->root_hash = parsed.compact_root_hash;
                 parsed.entry.compact_storage->has_root = true;
             }
@@ -2684,7 +2756,7 @@ static ErlNifFunc nif_funcs[] = {
     {"account_map_compact", 1, account_map_compact, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"account_map_uncompact_state", 1, account_map_uncompact_state, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"account_map_storage_put_map", 2, account_map_storage_put_map, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"account_map_storage", 3, account_map_storage, 0},
+    {"account_map_storage", 3, account_map_storage, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"account_map_storage_roots", 2, account_map_storage_roots, 0},
     {"account_map_proof", 2, account_map_proof, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"account_map_proof", 3, account_map_proof, ERL_NIF_DIRTY_JOB_CPU_BOUND},
