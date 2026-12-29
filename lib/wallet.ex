@@ -79,11 +79,6 @@ defmodule Wallet do
   def printable(wallet),
     do: "#{String.pad_trailing(words(wallet), 16)} (#{base16(wallet)})"
 
-  def nick(nil), do: "nil"
-
-  def nick(wallet),
-    do: "#{words(wallet)} (#{String.slice(base16(wallet), 0..5)})"
-
   def base16(wallet) do
     Base16.encode(address!(wallet))
   end
@@ -114,9 +109,6 @@ defmodule Wallet do
   def privkey(wallet(privkey: nil)), do: {:error, nil}
   def privkey(wallet(privkey: privkey)), do: {:ok, privkey}
 
-  def privkey?(wallet(privkey: nil)), do: false
-  def privkey?(wallet(privkey: _privkey)), do: true
-
   def equal?(wallet() = a, wallet() = b) do
     Wallet.address!(a) == Wallet.address!(b)
   end
@@ -136,10 +128,6 @@ defmodule Wallet do
   def recover!(msg, signature, algo \\ :kec) do
     Secp256k1.recover!(signature, msg, algo)
     |> from_pubkey()
-  end
-
-  def verify?(wallet() = w, msg, signature, algo \\ :kec) do
-    Secp256k1.verify(pubkey!(w), msg, signature, algo)
   end
 
   def sign!(wallet() = w, msg, algo \\ :kec) do

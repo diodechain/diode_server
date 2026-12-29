@@ -76,10 +76,6 @@ defmodule Chain.Block do
     end
   end
 
-  def account_storage_root_hash(%Block{} = block, account_id) do
-    Chain.State.storage_root_hash(state(block), account_id)
-  end
-
   def account_storage_root_hashes(%Block{} = block, account_id) do
     Chain.State.storage_root_hashes(state(block), account_id)
   end
