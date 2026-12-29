@@ -36,7 +36,7 @@ defmodule PeerTest do
     assert Chain.peak() == size + 1
 
     # Creating peer connection
-    pid = Server.ensure_node_connection(PeerHandler, Wallet.new(), "localhost", peer_port(1))
+    pid = Server.ensure_node_connection(PeerHandler, nil, "localhost", peer_port(1))
     assert GenServer.call(pid, {:rpc, [PeerHandler.ping()]}) == [PeerHandler.pong()]
 
     # Waiting for the connection to settle
