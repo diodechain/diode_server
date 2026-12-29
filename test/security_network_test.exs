@@ -311,47 +311,6 @@ defmodule SecurityNetworkTest do
     assert st.expiry_len <= 1
   end
 
-  test "Chain.Pool.replace_transaction does not double-count sender_counts when new_key exists (F14)" do
-    wallet = Wallet.new()
-    priv = Wallet.privkey!(wallet)
-    from = Wallet.address!(wallet)
-    to = Wallet.address!(Wallet.new())
-
-    tx1 =
-      %Transaction{
-        chain_id: Diode.chain_id(),
-        nonce: 0,
-        gasPrice: 0,
-        gasLimit: 21_000,
-        to: to,
-        value: 0,
-        data: <<>>
-      }
-      |> Transaction.sign(priv)
-
-    tx2 =
-      %Transaction{
-        chain_id: Diode.chain_id(),
-        nonce: 1,
-        gasPrice: 0,
-        gasLimit: 21_000,
-        to: to,
-        value: 0,
-        data: <<>>
-      }
-      |> Transaction.sign(priv)
-
-    assert %Transaction{} = Chain.Pool.add_transaction(tx1, false)
-    assert %Transaction{} = Chain.Pool.add_transaction(tx2, false)
-    assert Map.get(Chain.Pool.debug_state().sender_counts, from) == 2
-
-    Chain.Pool.replace_transaction(tx1, tx2)
-    # Sync with GenServer
-    st = Chain.Pool.debug_state()
-    assert st.size == 1
-    assert Map.get(st.sender_counts, from) == 1
-  end
-
   test "EdgeV2 bounds window_size, keys, nonce gap, and avoids infinite recursion" do
     assert ["error", 400, "invalid window_size"] =
              EdgeV2.handle_rpc(["getblockquick", <<1>>, <<10_000::unsigned-size(16)>>])

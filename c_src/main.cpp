@@ -228,6 +228,44 @@ int test_difference_stress() {
     return 0;
 }
 
+int test_preallocator_stripes() {
+    Tree tree;
+    struct Dummy {
+        size_t value;
+        explicit Dummy(Tree &) : value(42) {}
+    };
+    PreAllocator<Dummy> alloc(tree);
+    constexpr size_t total = MERKLE_STRIPE_SIZE * 4 + 3;
+    std::vector<Dummy *> items;
+    items.reserve(total);
+    for (size_t i = 0; i < total; i++) {
+        Dummy *d = alloc.new_item();
+        d->value = i + 1;
+        items.push_back(d);
+    }
+    // Destroy the back half and verify LIFO reuse from m_backbuffer.
+    size_t half = total / 2;
+    std::vector<Dummy *> freed;
+    for (size_t i = half; i < total; i++) {
+        freed.push_back(items[i]);
+        alloc.destroy_item(items[i]);
+    }
+    for (size_t i = freed.size(); i > 0; i--) {
+        Dummy *reused = alloc.new_item();
+        if (reused != freed[i - 1]) {
+            std::cout << "test_preallocator_stripes: expected LIFO reuse" << std::endl;
+            return 1;
+        }
+    }
+    // Allocate extra items to force additional stripe growth after reuse.
+    for (size_t i = 0; i < MERKLE_STRIPE_SIZE * 2; i++) {
+        Dummy *d = alloc.new_item();
+        d->value = 1000 + i;
+    }
+    std::cout << "preallocator_stripes ok" << std::endl;
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
     if (argc > 1 && argv[1] == std::string("diffstress")) {
         return test_difference_stress();
@@ -254,6 +292,7 @@ int main(int argc, char *argv[]) {
     if (test3(1024, "0xcad280c10f8529ad36bce8e3b03a464987c6d4286c21bfcba0a76acd237e9025", 512)) return 1;
     if (test2(1000000, "0x3f7fc2e10181d3936167cf16dbb8efd40f9d8703402c630a95eb1182bd0dcc70")) return 1;
     if (test4(1024)) return 1;
+    if (test_preallocator_stripes()) return 1;
     if (test_difference_stress()) return 1;
     return 0;
 }

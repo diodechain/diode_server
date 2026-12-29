@@ -112,24 +112,6 @@ defmodule Chain.Pool do
     end
   end
 
-  def replace_transaction(old_tx, new_tx) do
-    old_key = Transaction.hash(old_tx)
-    new_key = Transaction.hash(new_tx)
-    from = safe_from(new_tx)
-    gas_price = Transaction.gas_price(new_tx)
-    {executable?, affordable?} = classify_tx(new_tx, from)
-    now = System.os_time(:second)
-
-    cast(fn pool ->
-      pool =
-        pool
-        |> drop_keys([old_key, new_key])
-        |> insert_tx(new_key, new_tx, from, gas_price, executable?, affordable?, now)
-
-      {:noreply, pool}
-    end)
-  end
-
   @spec flush() :: [Transaction.t()]
   def flush() do
     call(fn %{transactions: transactions}, _from ->
@@ -359,13 +341,5 @@ defmodule Chain.Pool do
 
   def handle_call(fun, from, state) when is_function(fun) do
     fun.(state, from)
-  end
-
-  defp cast(fun) do
-    GenServer.cast(__MODULE__, fun)
-  end
-
-  def handle_cast(fun, state) when is_function(fun) do
-    fun.(state)
   end
 end
