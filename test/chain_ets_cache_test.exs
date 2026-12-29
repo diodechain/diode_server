@@ -26,16 +26,12 @@ defmodule ChainEtsCacheTest do
     hash = Block.hash(block)
     BlockProcess.cache_block(block)
 
-    :ets.insert(
-      Chain.BlockCache,
-      {hash,
-       %Chain.BlockCache{
-         difficulty: max(1, td),
-         total_difficulty: td,
-         epoch: Block.epoch(block),
-         last_final: nil
-       }}
-    )
+    EtsLru.put(Chain.BlockCache, hash, %Chain.BlockCache{
+      difficulty: max(1, td),
+      total_difficulty: td,
+      epoch: Block.epoch(block),
+      last_final: nil
+    })
 
     Model.ChainSql.put_new_block(block)
     Chain.ets_add_alt(block)
@@ -233,12 +229,13 @@ defmodule ChainEtsCacheTest do
     # 1) Shorter winning fork: branches at peak_num - 2, ends at peak_num - 1 with higher TD.
     # Chain.add_block computes total_difficulty as Block.difficulty + BlockCache.total_difficulty(parent),
     # while old_peak_hash stays cached at base_td. Temporarily raise fork_parent's cached TD.
-    [{^fork_parent_hash, orig_parent_cache}] = :ets.lookup(Chain.BlockCache, fork_parent_hash)
+    orig_parent_cache = Chain.BlockCache.cache(fork_parent_hash)
+    assert orig_parent_cache != nil
 
-    :ets.insert(
-      Chain.BlockCache,
-      {fork_parent_hash, %{orig_parent_cache | total_difficulty: base_td + 1_000_000}}
-    )
+    EtsLru.put(Chain.BlockCache, fork_parent_hash, %{
+      orig_parent_cache
+      | total_difficulty: base_td + 1_000_000
+    })
 
     short_b = insert_block_for_reorg(mine_alt(fork_parent, 3), base_td + 1_000_001)
     short_hash = Block.hash(short_b)
@@ -246,7 +243,7 @@ defmodule ChainEtsCacheTest do
     Model.ChainSql.Writer.wait_for_done()
     assert short_num == peak_num - 1
     assert :added = Chain.add_block(short_hash, fork_parent_hash, false)
-    :ets.insert(Chain.BlockCache, {fork_parent_hash, orig_parent_cache})
+    EtsLru.put(Chain.BlockCache, fork_parent_hash, orig_parent_cache)
 
     assert Chain.peak() == short_num
     assert Chain.peak_hash() == short_hash
