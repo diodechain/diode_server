@@ -1,4 +1,5 @@
 #include "merkletree.hpp"
+#include <cassert>
 #include <iostream>
 #include <chrono>
 
@@ -179,7 +180,7 @@ void map_put(pair_list_t &map, pair_t &new_pair) {
     map.push_back(new_pair);
 }
 
-bool decide(pair_t &pair, uint8_t prefix_len) {
+bool decide(pair_t &pair, size_t prefix_len) {
     return pair.key_hash.bit(prefix_len) == LEFT;
 }
 
@@ -279,24 +280,53 @@ void Tree::split_node(ItemId tree_id) {
     }
 
     ItemId L = pool->alloc_leaf(*this);
-    ItemId R = pool->alloc_leaf(*this);
-    Item *tl = pool->get(L);
-    Item *tr = pool->get(R);
-    tl->prefix = t->prefix;
-    tl->prefix.push_back(LEFT);
-    tr->prefix = t->prefix;
-    tr->prefix.push_back(RIGHT);
+    ItemId R = kItemNull;
+    try {
+        R = pool->alloc_leaf(*this);
+        Item *tl = pool->get(L);
+        Item *tr = pool->get(R);
+        tl->prefix = t->prefix;
+        tl->prefix.push_back(LEFT);
+        tr->prefix = t->prefix;
+        tr->prefix.push_back(RIGHT);
 
-    for (pair_t *pair : *t->leaf_bucket) {
-        if (decide(*pair, t->prefix.size())) {
-            tl->leaf_bucket->push_back_no_delete(pair);
-        } else {
-            tr->leaf_bucket->push_back_no_delete(pair);
+        for (pair_t *pair : *t->leaf_bucket) {
+            if (decide(*pair, t->prefix.size())) {
+                tl->leaf_bucket->push_back_no_delete(pair);
+            } else {
+                tr->leaf_bucket->push_back_no_delete(pair);
+            }
         }
-    }
 
-    split_node(L);
-    split_node(R);
+        split_node(L);
+        split_node(R);
+    } catch (...) {
+        // Clear borrowed pair pointers before freeing unlinked subtrees so
+        // t->leaf_bucket remains sole owner and no double-free occurs.
+        auto detach_pairs = [this](auto &self, ItemId id) -> void {
+            Item *node = pool->get(id);
+            if (!node) {
+                return;
+            }
+            if (node->is_leaf) {
+                if (node->leaf_bucket) {
+                    node->leaf_bucket->clear_no_delete();
+                }
+            } else {
+                self(self, node->left_id);
+                self(self, node->right_id);
+            }
+        };
+        detach_pairs(detach_pairs, L);
+        pool->incr_ref(L);
+        pool->decr_ref(L);
+        if (R != kItemNull) {
+            detach_pairs(detach_pairs, R);
+            pool->incr_ref(R);
+            pool->decr_ref(R);
+        }
+        throw;
+    }
 
     t->leaf_bucket->clear_no_delete();
     delete t->leaf_bucket;
@@ -389,7 +419,7 @@ ItemId Tree::update_merkle_hash_count(ItemId item_id, bin_t &binary_buffer) {
         uint256_t *hv = it.ensure_hashes();
         if (it.hash_count <= LEAF_SIZE) {
             if (!it.leaf_bucket) {
-                it.leaf_bucket = new pair_list_t(*it.m_tree);
+                it.leaf_bucket = new pair_list_t(*this);
             }
             it.each(*this, [&it](pair_t &pair) {
                 map_put(*it.leaf_bucket, pair);
@@ -466,9 +496,10 @@ proof_t make_hash_proof(uint256_t &hash) {
     return ret;
 }
 
-proof_t do_get_proofs(Tree &tree, ItemId item_id, pair_t &pair) {
+static proof_t do_get_proofs(Tree &tree, ItemId item_id, pair_t &pair) {
     proof_t ret;
     Item *item_ptr = tree.pool->get(item_id);
+    assert(!item_ptr->dirty);
     if (item_ptr->is_leaf) {
         Leaf leaf(tree);
         bucket_to_leaf(*item_ptr, leaf, hash_to_leafindex(pair));
@@ -479,18 +510,9 @@ proof_t do_get_proofs(Tree &tree, ItemId item_id, pair_t &pair) {
     }
 
     ret.type = 0;
-    bin_t buf;
-    ItemId new_left = tree.update_merkle_hash_count(item_ptr->left_id, buf);
-    if (new_left != item_ptr->left_id) {
-        tree.pool->set_left(item_id, new_left);
-    }
-    ItemId new_right = tree.update_merkle_hash_count(item_ptr->right_id, buf);
-    if (new_right != item_ptr->right_id) {
-        tree.pool->set_right(item_id, new_right);
-    }
-    item_ptr = tree.pool->get(item_id);
     Item *left = tree.pool->get(item_ptr->left_id);
     Item *right = tree.pool->get(item_ptr->right_id);
+    assert(!left->dirty && !right->dirty);
     uint256_t *rl = right->ensure_hashes();
     uint256_t *ll = left->ensure_hashes();
     int idx = hash_to_leafindex(pair);

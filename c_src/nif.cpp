@@ -2061,10 +2061,11 @@ account_map_storage_roots(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
             temp.insert_item(slot.key, slot.value);
             nif_loop_progress(env, i);
         }
+        uint256_t root = temp.root_hash();
         {
             std::lock_guard<std::mutex> root_lock(entry.compact_storage->root_mtx);
             if (!entry.compact_storage->has_root) {
-                entry.compact_storage->root_hash = temp.root_hash();
+                entry.compact_storage->root_hash = root;
                 entry.compact_storage->has_root = true;
             }
         }
@@ -2613,28 +2614,38 @@ static int on_upgrade(ErlNifEnv* /*env*/, void** /*priv*/, void** /*old_priv_dat
     return 0;
 }
 
+template <ERL_NIF_TERM (*Fn)(ErlNifEnv *, int, const ERL_NIF_TERM[])>
+static ERL_NIF_TERM nif_guard(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
+{
+    try {
+        return Fn(env, argc, argv);
+    } catch (const std::exception &) {
+        return enif_make_badarg(env);
+    }
+}
+
 static ErlNifFunc nif_funcs[] = {
     {"count_zeros", 1, merkletree_count_zeros, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"nif_stats_raw", 0, merkletree_nif_stats, 0},
-    {"account_map_new", 0, account_map_new, 0},
-    {"account_map_clone", 1, account_map_clone, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"account_map_lock", 1, account_map_lock, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"account_map_get", 2, account_map_get, 0},
-    {"account_map_put", 6, account_map_put, 0},
-    {"account_map_delete", 2, account_map_delete, 0},
-    {"account_map_root_hash", 1, account_map_root_hash, 0},
-    {"account_map_state_roots", 1, account_map_state_roots, 0},
-    {"account_map_size", 1, account_map_size, 0},
-    {"account_map_to_list", 1, account_map_to_list, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"account_map_difference_full", 2, account_map_difference_full, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"account_map_apply_difference", 2, account_map_apply_difference, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"account_map_compact", 1, account_map_compact, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"account_map_uncompact_state", 1, account_map_uncompact_state, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"account_map_storage_put_map", 2, account_map_storage_put_map, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"account_map_storage", 3, account_map_storage, 0},
-    {"account_map_storage_roots", 2, account_map_storage_roots, 0},
-    {"account_map_proof", 2, account_map_proof, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"account_map_proof", 3, account_map_proof, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_new", 0, nif_guard<account_map_new>, 0},
+    {"account_map_clone", 1, nif_guard<account_map_clone>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_lock", 1, nif_guard<account_map_lock>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_get", 2, nif_guard<account_map_get>, 0},
+    {"account_map_put", 6, nif_guard<account_map_put>, 0},
+    {"account_map_delete", 2, nif_guard<account_map_delete>, 0},
+    {"account_map_root_hash", 1, nif_guard<account_map_root_hash>, 0},
+    {"account_map_state_roots", 1, nif_guard<account_map_state_roots>, 0},
+    {"account_map_size", 1, nif_guard<account_map_size>, 0},
+    {"account_map_to_list", 1, nif_guard<account_map_to_list>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_difference_full", 2, nif_guard<account_map_difference_full>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_apply_difference", 2, nif_guard<account_map_apply_difference>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_compact", 1, nif_guard<account_map_compact>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_uncompact_state", 1, nif_guard<account_map_uncompact_state>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_storage_put_map", 2, nif_guard<account_map_storage_put_map>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_storage", 3, nif_guard<account_map_storage>, 0},
+    {"account_map_storage_roots", 2, nif_guard<account_map_storage_roots>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_proof", 2, nif_guard<account_map_proof>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_proof", 3, nif_guard<account_map_proof>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
 };
 
 ERL_NIF_INIT(Elixir.CMerkleTree, nif_funcs, on_load, on_reload, on_upgrade, NULL)

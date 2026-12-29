@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstdio>
 #include <iostream>
+#include <thread>
 
 int test0() {
     bits_t bits;
@@ -291,7 +292,7 @@ int test_security_hardening() {
         return 1;
     }
 
-    // 4. Forked dirty root_hash consistency across sibling forks
+    // 4. Forked dirty root_hash consistency across sibling forks (concurrent)
     Tree parent;
     for (int i = 0; i < 32; i++) {
         bin_t k(32, 0);
@@ -302,8 +303,109 @@ int test_security_hardening() {
     }
     Tree c1(parent);
     Tree c2(parent);
-    if (c1.root_hash() != c2.root_hash() || parent.root_hash() != c1.root_hash()) {
-        std::cout << "security: dirty fork root_hash mismatch!" << std::endl;
+    uint256_t h1, h2;
+    std::thread t1([&]() { h1 = c1.root_hash(); });
+    std::thread t2([&]() { h2 = c2.root_hash(); });
+    t1.join();
+    t2.join();
+    if (h1 != h2 || parent.root_hash() != h1) {
+        std::cout << "security: concurrent dirty fork root_hash mismatch!" << std::endl;
+        return 1;
+    }
+
+    // 5. F1 regression: parent destroyed before child collapses internal node (no dangling m_tree UAF)
+    Tree *heap_parent = new Tree();
+    for (int i = 0; i < 17; i++) {
+        uint256_t v;
+        v.value[31] = static_cast<uint8_t>(i + 1);
+        heap_parent->insert_item(keys[i], v);
+    }
+    Tree orphan(*heap_parent);
+    delete heap_parent;
+    orphan.delete_item(keys[0]);
+    uint256_t orphan_hash = orphan.root_hash();
+    if (orphan_hash != fresh.root_hash() || orphan.size() != 16) {
+        std::cout << "security: orphan collapse after parent destroy mismatch!" << std::endl;
+        return 1;
+    }
+
+    // 6. Dirty shared internal node collapsed directly by root_hash() without delete_item on child
+    Tree dirty_parent;
+    for (int i = 0; i < 17; i++) {
+        uint256_t v;
+        v.value[31] = static_cast<uint8_t>(i + 1);
+        dirty_parent.insert_item(keys[i], v);
+    }
+    dirty_parent.delete_item(keys[0]);
+    Tree dirty_child(dirty_parent);
+    uint256_t dc_hash = dirty_child.root_hash();
+    uint256_t dp_hash = dirty_parent.root_hash();
+    if (dc_hash != dp_hash || dc_hash != fresh.root_hash() || dirty_parent.size() != 16 || dirty_child.size() != 16) {
+        std::cout << "security: dirty shared collapse mismatch!" << std::endl;
+        return 1;
+    }
+
+    // 7. bits_t bounds checks (byte(32), bit(-1), bit(256)) and uint256_t::bit(256)
+    auto expect_oor = [](auto fn, const char *label) -> bool {
+        try {
+            fn();
+        } catch (const std::out_of_range &) {
+            return true;
+        }
+        std::cout << "security: expected out_of_range for " << label << std::endl;
+        return false;
+    };
+    if (!expect_oor([&]() { (void)bits.byte(32); }, "bits_t::byte(32)")) return 1;
+    if (!expect_oor([&]() { (void)bits.bit(-1); }, "bits_t::bit(-1)")) return 1;
+    if (!expect_oor([&]() { (void)bits.bit(256); }, "bits_t::bit(256)")) return 1;
+    uint256_t u;
+    if (!expect_oor([&]() { (void)u.bit(256); }, "uint256_t::bit(256)")) return 1;
+
+    // 8. pair_list_t overflow guards (push_back, push_back_no_delete, insert)
+    Tree pl_tree;
+    pair_list_t pl(pl_tree);
+    pair_t dummy_pair;
+    for (int i = 0; i < LEAF_SIZE + 1; i++) {
+        pl.push_back(dummy_pair);
+    }
+    auto expect_len_err = [](auto fn, const char *label) -> bool {
+        try {
+            fn();
+        } catch (const std::length_error &) {
+            return true;
+        }
+        std::cout << "security: expected length_error for " << label << std::endl;
+        return false;
+    };
+    if (!expect_len_err([&]() { pl.push_back(dummy_pair); }, "pair_list_t::push_back")) return 1;
+    if (!expect_len_err([&]() { pl.push_back_no_delete(&dummy_pair); }, "pair_list_t::push_back_no_delete")) return 1;
+    if (!expect_len_err([&]() { pl.insert(0, dummy_pair); }, "pair_list_t::insert")) return 1;
+
+    // 9. split_node exception cleanup: forcing depth 256 overflow must not leak L/R nodes or double-free
+    Tree split_tree;
+    Item *root_item = split_tree.pool->get(split_tree.root_id);
+    for (int i = 0; i < 256; i++) {
+        root_item->prefix.push_back(false);
+    }
+    for (int i = 0; i < LEAF_SIZE + 1; i++) {
+        bin_t k(32, 0);
+        k[31] = static_cast<uint8_t>(i);
+        uint256_t v;
+        v.value[31] = static_cast<uint8_t>(i + 1);
+        pair_t p(k, v);
+        root_item->leaf_bucket->push_back(p);
+    }
+    size_t live_before = split_tree.pool->live_nodes();
+    bool split_threw = false;
+    try {
+        split_tree.split_node(split_tree.root_id);
+    } catch (const std::length_error &) {
+        split_threw = true;
+    }
+    size_t live_after = split_tree.pool->live_nodes();
+    if (!split_threw || live_after != live_before) {
+        std::cout << "security: split_node cleanup failed (threw=" << split_threw
+                  << " live_before=" << live_before << " live_after=" << live_after << ")" << std::endl;
         return 1;
     }
 

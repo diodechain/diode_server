@@ -93,9 +93,12 @@ public:
         return data() + sizeof(value);
     }
 
-    bool bit(int index) {
-        int elem = index / (sizeof(value[0]) * 8);
-        int bit = 7 - (index % (sizeof(value[0]) * 8));
+    bool bit(size_t index) {
+        if (index >= sizeof(value) * 8) {
+            throw std::out_of_range("uint256_t bit index out of range");
+        }
+        size_t elem = index / (sizeof(value[0]) * 8);
+        int bit = 7 - static_cast<int>(index % (sizeof(value[0]) * 8));
         return (value[elem] & (1 << bit)) != 0;
     }
 
