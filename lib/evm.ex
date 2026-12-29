@@ -228,28 +228,30 @@ defmodule Evm do
     ##############################
     ##### EVM Init functions #####
     ##############################
+    def intrinsic_gas(%Transaction{} = tx) do
+      payload = Transaction.payload(tx)
+      zeros = CMerkleTree.count_zeros(payload)
+      ones = byte_size(payload) - zeros
+
+      base =
+        zeros * Evm.gas_cost(:GTXDATAZERO) +
+          ones * Evm.gas_cost(:GTXDATANONZERO) +
+          Evm.gas_cost(:GTRANSACTION)
+
+      if Transaction.contract_creation?(tx) do
+        base + Evm.gas_cost(:GTXCREATE)
+      else
+        base
+      end
+    end
+
     def gas(%Task{tx: tx, internal: true}) do
       Transaction.gas_limit(tx)
     end
 
     def gas(%Task{tx: tx}) do
       # Calculation of initial gas according to yellow paper 6.2
-      gas = Transaction.gas_limit(tx)
-
-      zeros = CMerkleTree.count_zeros(Transaction.payload(tx))
-      ones = byte_size(Transaction.payload(tx)) - zeros
-
-      gas = gas - zeros * Evm.gas_cost(:GTXDATAZERO)
-      gas = gas - ones * Evm.gas_cost(:GTXDATANONZERO)
-
-      gas =
-        if Transaction.contract_creation?(tx) do
-          gas - Evm.gas_cost(:GTXCREATE)
-        else
-          gas
-        end
-
-      gas - Evm.gas_cost(:GTRANSACTION)
+      Transaction.gas_limit(tx) - intrinsic_gas(tx)
     end
 
     def evm(%Task{} = task) do
@@ -347,6 +349,10 @@ defmodule Evm do
     else
       _ -> ret
     end
+  end
+
+  def eval_internal(%Evm{gas: gas} = evm) when gas < 0 do
+    {:evmc_out_of_gas, %{evm | gas: 0, msg: :evmc_out_of_gas}}
   end
 
   def eval_internal(%Evm{} = evm) do
@@ -631,8 +637,8 @@ defmodule Evm do
       State.ensure_account(state(evm), addr)
       |> Account.code()
 
-    length = min(size, byte_size(code) - offset)
-    code = binary_part(code, offset, length)
+    length = min(size, max(0, byte_size(code) - offset))
+    code = if length == 0, do: <<>>, else: binary_part(code, offset, length)
 
     true = Port.command(evm.port, <<length::unsigned-little-size(64), code::binary-size(length)>>)
     {:cont, evm}
@@ -733,7 +739,18 @@ defmodule Evm do
            count::unsigned-little-size(64), topics::binary>>,
          %Evm{} = evm
        ) do
-    topics = for n <- 1..count, do: binary_part(topics, (n - 1) * 32, 32)
+    topics =
+      cond do
+        count == 0 ->
+          []
+
+        count * 32 <= byte_size(topics) ->
+          for n <- 1..count, do: binary_part(topics, (n - 1) * 32, 32)
+
+        true ->
+          raise ArgumentError, "invalid emit_log topic count #{count}"
+      end
+
     logs = evm.logs ++ [{addr, topics, data}]
     {:cont, %{evm | logs: logs}}
   end

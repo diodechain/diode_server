@@ -116,9 +116,14 @@ defmodule Secp256k1 do
 
   @spec recover(signature(), binary(), :sha | :kec | :none) ::
           {:ok, public_key()} | {:error, String.t()}
-  def recover(signature, msg, algo \\ :sha) do
-    <<recid, signature::binary>> = signature
+  def recover(signature, msg, algo \\ :sha)
+
+  def recover(<<recid, signature::binary-size(64)>>, msg, algo) when recid in 0..3 do
     :libsecp256k1.ecdsa_recover_compact(hash(algo, msg), signature, :compressed, recid)
+  end
+
+  def recover(_signature, _msg, _algo) do
+    {:error, "invalid signature"}
   end
 
   @spec rlp_to_bitcoin(binary, binary, binary) :: nil | <<_::520>>

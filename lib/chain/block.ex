@@ -937,9 +937,11 @@ defmodule Chain.Block do
   defp miner_signature_usable?(nil), do: false
   defp miner_signature_usable?(<<>>), do: false
 
-  defp miner_signature_usable?(bin) when is_binary(bin) do
+  defp miner_signature_usable?(bin) when is_binary(bin) and byte_size(bin) == 65 do
     :binary.decode_unsigned(bin) != 0
   end
+
+  defp miner_signature_usable?(_other), do: false
 
   defp miner_signature_hex(%Block{header: %Header{miner_signature: sig}}) do
     case sig do

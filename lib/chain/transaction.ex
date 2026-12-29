@@ -98,10 +98,12 @@ defmodule Chain.Transaction do
   @spec validate(Chain.Transaction.t()) :: true | {non_neg_integer(), any()}
   def validate(tx) do
     with {1, %Chain.Transaction{}} <- {1, tx},
-         {2, 65} <- {2, byte_size(signature(tx))},
-         {4, true} <- {4, value(tx) >= 0},
-         {5, true} <- {5, gas_price(tx) >= 0},
-         {6, true} <- {6, gas_limit(tx) >= 0},
+         {2, sig} when is_binary(sig) <- {2, signature(tx)},
+         {2, 65} <- {2, byte_size(sig)},
+         {3, true} <- {3, is_integer(nonce(tx)) and nonce(tx) >= 0},
+         {4, true} <- {4, is_integer(value(tx)) and value(tx) >= 0},
+         {5, true} <- {5, is_integer(gas_price(tx)) and gas_price(tx) >= 0},
+         {6, true} <- {6, is_integer(gas_limit(tx)) and gas_limit(tx) >= 0},
          {7, true} <- {7, byte_size(payload(tx)) >= 0} do
       true
     else
