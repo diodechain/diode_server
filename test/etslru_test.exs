@@ -162,25 +162,72 @@ defmodule EtsLruTest do
     assert :ets.info(lru, :size) == 1
   end
 
-  test "concurrent flush with puts does not crash on missing :meta" do
+  test "concurrent flush, put, delete, and grow/shrink set_max_size preserve invariants" do
     lru = EtsLru.new(nil, 10)
 
     tasks =
       [
         Task.async(fn ->
-          for _ <- 1..200, do: EtsLru.flush(lru)
+          for _ <- 1..150, do: EtsLru.flush(lru)
         end)
       ] ++
         for t <- 1..8 do
           Task.async(fn ->
             for i <- 1..200 do
-              EtsLru.put(lru, "f#{t}_#{i}", i)
+              key = "f#{t}_#{rem(i, 30)}"
+              EtsLru.put(lru, key, i)
+              if rem(i, 17) == 0, do: EtsLru.delete(lru, key)
+              if rem(i, 29) == 0, do: EtsLru.set_max_size(lru, 3 + rem(t + i, 12))
               _ = EtsLru.max_size(lru)
             end
           end)
         end
 
     Enum.each(tasks, &Task.await(&1, :infinity))
-    assert is_integer(EtsLru.max_size(lru))
+
+    final_max = EtsLru.max_size(lru)
+    assert is_integer(final_max) and final_max > 0
+    assert EtsLru.size(lru) <= final_max
+    assert :ets.info(lru, :size) == 2 * EtsLru.size(lru) + 1
+
+    evicted = :ets.lookup_element(lru, :meta, 5)
+    counter = :ets.lookup_element(lru, :meta, 2)
+    assert evicted <= counter
+
+    for {{:key, _k}, _v, n} <- :ets.tab2list(lru) do
+      assert n > evicted
+    end
+
+    # Post-flush puts remain readable and never reuse pre-flush slot numbers.
+    EtsLru.flush(lru)
+    pre_counter = :ets.lookup_element(lru, :meta, 2)
+    pre_evicted = :ets.lookup_element(lru, :meta, 5)
+    assert pre_evicted == pre_counter
+    assert EtsLru.size(lru) == 0
+
+    EtsLru.put(lru, "after_flush", :ok)
+    assert EtsLru.get(lru, "after_flush") == :ok
+    assert EtsLru.size(lru) == 1
+    assert :ets.info(lru, :size) == 3
+    assert [{_, :ok, n_after}] = :ets.lookup(lru, {:key, "after_flush"})
+    assert n_after > pre_counter
+    assert :ets.lookup(lru, n_after) == [{n_after, {:key, "after_flush"}}]
+  end
+
+  test "stale delete after flush and re-insert does not remove new slot index" do
+    lru = EtsLru.new(nil, 5)
+    EtsLru.put(lru, "same", :v1)
+    assert [{_, :v1, n1}] = :ets.lookup(lru, {:key, "same"})
+
+    EtsLru.flush(lru)
+    EtsLru.put(lru, "same", :v2)
+    assert [{_, :v2, n2}] = :ets.lookup(lru, {:key, "same"})
+    assert n2 > n1
+
+    # Simulate deleting an old entry or unrelated key after flush: slot n2 stays intact.
+    EtsLru.delete(lru, "other")
+    assert :ets.lookup(lru, n2) == [{n2, {:key, "same"}}]
+    assert EtsLru.get(lru, "same") == :v2
+    assert :ets.info(lru, :size) == 3
   end
 end

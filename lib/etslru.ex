@@ -26,34 +26,24 @@ defmodule EtsLru do
     filter_fun = filter(lru)
 
     if not is_nil(value) and filter_fun.(value) do
-      key = {:key, key}
+      ekey = {:key, key}
 
-      case :ets.lookup(lru, key) do
-        [{^key, ^value, _n}] ->
-          :ok
+      with_write_lock(lru, fn ->
+        case :ets.lookup(lru, ekey) do
+          [{^ekey, ^value, _n}] ->
+            :ok
 
-        [{^key, _old_value, _old_n}] ->
-          :ets.update_element(lru, key, [{2, value}])
+          [{^ekey, _old_value, _old_n}] ->
+            :ets.update_element(lru, ekey, [{2, value}])
 
-        [] ->
-          n = :ets.update_counter(lru, :meta, 1)
-
-          if :ets.insert_new(lru, {key, value, n}) do
-            :ets.insert(lru, {n, key})
+          [] ->
+            n = :ets.update_counter(lru, :meta, 1)
+            :ets.insert(lru, {ekey, value, n})
+            :ets.insert(lru, {n, ekey})
             cur_max = max_size(lru)
-            cur_n = :ets.lookup_element(lru, :meta, 2)
-            evict_up_to(lru, cur_n - cur_max)
-
-            if n <= :ets.lookup_element(lru, :meta, 5) do
-              evict_slot(lru, n)
-            end
-          else
-            :ets.update_element(lru, key, [{2, value}])
-            cur_max = max_size(lru)
-            cur_n = :ets.lookup_element(lru, :meta, 2)
-            evict_up_to(lru, cur_n - cur_max)
-          end
-      end
+            evict_up_to(lru, n - cur_max)
+        end
+      end)
     end
 
     value
@@ -69,14 +59,17 @@ defmodule EtsLru do
   def delete(lru, key) do
     ekey = {:key, key}
 
-    case :ets.lookup(lru, ekey) do
-      [{^ekey, _value, n}] ->
-        :ets.delete(lru, ekey)
-        :ets.delete(lru, n)
+    with_write_lock(lru, fn ->
+      case :ets.lookup(lru, ekey) do
+        [{^ekey, _value, n}] ->
+          :ets.delete(lru, ekey)
+          :ets.select_delete(lru, [{{n, ekey}, [], [true]}])
+          true
 
-      [] ->
-        true
-    end
+        [] ->
+          true
+      end
+    end)
   end
 
   def fetch(lru, key, fun) do
@@ -126,27 +119,41 @@ defmodule EtsLru do
   end
 
   def set_max_size(lru, max_size) when is_integer(max_size) and max_size > 0 do
-    # Write new max_size before reading n so any put/3 with n_put > n observes max_size.
-    :ets.update_element(lru, :meta, [{3, max_size}])
-    n = :ets.lookup_element(lru, :meta, 2)
-    evict_up_to(lru, n - max_size)
-    true
+    with_write_lock(lru, fn ->
+      :ets.update_element(lru, :meta, [{3, max_size}])
+      n = :ets.lookup_element(lru, :meta, 2)
+      evict_up_to(lru, n - max_size)
+      true
+    end)
   end
 
   def flush(lru) do
-    # Delete 2-tuple slot rows and 3-tuple key rows while keeping the 5-tuple :meta row intact.
-    :ets.select_delete(lru, [
-      {{:"$1", :_, :_}, [], [true]},
-      {{:"$1", :_}, [], [true]}
-    ])
+    with_write_lock(lru, fn ->
+      # Delete 2-tuple slot rows and 3-tuple key rows while keeping the 5-tuple :meta row intact.
+      # Never reset slot counter (pos 2) or evicted watermark (pos 5) so slot numbers are
+      # strictly monotonic across flushes and stale writers/deleters cannot collide or poison.
+      :ets.select_delete(lru, [
+        {{:"$1", :_, :_}, [], [true]},
+        {{:"$1", :_}, [], [true]}
+      ])
 
-    :ets.update_element(lru, :meta, [{2, 0}, {5, 0}])
-    true
+      cur_n = :ets.lookup_element(lru, :meta, 2)
+      evicted = :ets.lookup_element(lru, :meta, 5)
+      if cur_n > evicted, do: :ets.update_element(lru, :meta, [{5, cur_n}])
+      true
+    end)
   end
 
   #
   # Private functions below
   #
+
+  # Node-local mutex serializing structural mutations (put/delete/set_max_size/flush)
+  # while keeping get/size/to_list/max_size/filter lock-free. Lock order is always
+  # fetch/update key lock -> {:etslru_write, lru}; this lock never invokes user callbacks.
+  defp with_write_lock(lru, fun) do
+    :global.trans({{:etslru_write, lru}, self()}, fun, [node()])
+  end
 
   defp evict_up_to(lru, target) when target > 0 do
     evicted = :ets.lookup_element(lru, :meta, 5)
