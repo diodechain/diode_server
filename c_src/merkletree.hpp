@@ -44,7 +44,7 @@ public:
         return (m_value[elem] & (1 << bit)) != 0;
     }
 
-    size_t size() {
+    size_t size() const {
         return m_size;
     }
 
@@ -186,7 +186,7 @@ public:
         return *m_pairs[index];
     }
 
-    size_t size() {
+    size_t size() const {
         return m_size;
     }
 
@@ -305,7 +305,14 @@ public:
         }
     }
     void difference(Tree &other, Tree &into);
+    // Symmetric subtree-pruning diff. Invokes cb(pair_in_this_or_null, pair_in_other_or_null)
+    // exactly once for every key absent on one side or holding a different value.
+    void diff_visit(const Tree &other,
+            const std::function<void(const pair_t *, const pair_t *)> &cb) const;
 
 private:
     ItemId insert_path(ItemId node_id, pair_t &pair);
+    void update_merkle_hash_count_nolock(ItemId item_id, bin_t &binary_buffer);
+    void split_node_nolock(ItemId tree_id);
+    ItemId fork_for_write_nolock(ItemId id);
 };
