@@ -165,13 +165,12 @@ defmodule Chain.Block do
   @spec validate(Chain.Block.t(), boolean()) :: Chain.Block.ref() | {non_neg_integer(), any()}
   def validate(%Block{} = block, false) do
     # IO.puts("Block #{number(block)}.: #{length(transactions(block))}txs")
-    tc(:cache, fn -> BlockCache.cache(block) end)
-
     with {_, %Block{}} <- {:is_block, block},
          {_, true} <-
            test(:has_parent, fn -> parent_hash(block) == with_parent(block, &hash/1) end),
          {_, true} <-
            test(:correct_number, fn -> number(block) == with_parent(block, &number/1) + 1 end),
+         _ <- tc(:cache, fn -> BlockCache.cache(block) end),
          {_, true} <-
            test_tc(:diverse, fn ->
              is_diverse?(ChainDefinition.min_diversity(number(block)), block)
@@ -206,8 +205,6 @@ defmodule Chain.Block do
 
   def validate(%Block{} = wire_block, true) do
     # IO.puts("Block #{number(wire_block)}.: #{length(transactions(wire_block))}txs")
-    tc(:cache, fn -> BlockCache.cache(wire_block) end)
-
     with {_, %Block{}} <- {:is_block, wire_block},
          {_, true} <-
            test(:has_parent, fn ->
@@ -217,6 +214,7 @@ defmodule Chain.Block do
            test(:correct_number, fn ->
              number(wire_block) == with_parent(wire_block, &number/1) + 1
            end),
+         _ <- tc(:cache, fn -> BlockCache.cache(wire_block) end),
          {_, true} <- test(:hash_valid, fn -> hash_valid?(wire_block) end),
          {_, []} <-
            test_tc(:tx_valid, fn ->

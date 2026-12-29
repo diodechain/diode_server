@@ -382,8 +382,8 @@ defmodule Network.Server do
       reuseaddr: true,
       key: {:ECPrivateKey, Secp256k1.der_encode_private(private, public)},
       show_econnreset: true,
-      nodelay: false,
-      delay_send: true,
+      nodelay: true,
+      delay_send: false,
       log_level: :warning,
       log_alert: false
     ] ++
