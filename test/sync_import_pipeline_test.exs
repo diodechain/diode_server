@@ -434,4 +434,156 @@ defmodule SyncImportPipelineTest do
       TestHelper.reset()
     end
   end
+
+  test "R2-F1: jumpblock queued behind >=64 items flushes promptly without deadlocking descendants" do
+    TestHelper.reset()
+    Chain.Pool.flush()
+    ChainSql.Writer.wait_for_done()
+    %Block{} = base = Chain.with_peak(& &1)
+    base_state = Block.state(base)
+    base_hash = Block.hash(base)
+
+    # Seed 70 queued non-jump entries ahead of jumpblock #501 by pausing Writer via :sys.suspend
+    # so #501 is placed behind >=64 queued items, then resume Writer and submit #502..#532
+    # (31 descendants, exceeding the 20-entry BlockProcess.State FIFO).
+    anchor_hash = :crypto.hash(:sha256, "r2f1-anchor-501")
+
+    anchor = %{
+      base
+      | header: %{
+          base.header
+          | number: 501,
+            previous_block: base_hash,
+            block_hash: anchor_hash,
+            state_hash: Chain.State.clone(base_state)
+        }
+    }
+
+    filler_blocks =
+      Enum.map(1..70, fn i ->
+        h = :crypto.hash(:sha256, "r2f1-filler-#{i}")
+
+        %{
+          base
+          | header: %{
+              base.header
+              | number: 501,
+                previous_block: base_hash,
+                block_hash: h,
+                state_hash: Chain.State.clone(base_state)
+            }
+        }
+      end)
+
+    descendants =
+      Enum.map(502..532, fn num ->
+        h = :crypto.hash(:sha256, "r2f1-desc-#{num}")
+
+        parent =
+          if num == 502,
+            do: anchor_hash,
+            else: :crypto.hash(:sha256, "r2f1-desc-#{num - 1}")
+
+        %{
+          base
+          | header: %{
+              base.header
+              | number: num,
+                previous_block: parent,
+                block_hash: h,
+                state_hash: Chain.State.clone(base_state)
+            }
+        }
+      end)
+
+    try do
+      :ets.insert(Chain, {501, anchor_hash})
+      :ets.insert(Chain, {anchor_hash, 501})
+      BlockProcess.cache_block(anchor)
+
+      # Queue 70 filler blocks directly in Writer while suspended, so anchor #501 lands behind >=64 items
+      :sys.suspend(ChainSql.Writer)
+
+      try do
+        Enum.each(filler_blocks, fn blk ->
+          Model.Ets.put(ChainSql.Writer, Block.hash(blk), blk)
+          ChainSql.Writer.cast({:submit, {:hash, Block.hash(blk)}})
+        end)
+      after
+        :sys.resume(ChainSql.Writer)
+      end
+
+      # submit_new_block on jumpblock #501 must flush everything through #501 before returning
+      task =
+        Task.async(fn ->
+          assert ChainSql.put_new_block(anchor)
+          assert Model.Ets.lookup(ChainSql.Writer, anchor_hash) == nil
+          ChainSql.put_block_number(anchor)
+
+          Enum.each(descendants, fn blk ->
+            assert ChainSql.put_new_block(blk)
+            ChainSql.put_block_number(blk)
+          end)
+
+          ChainSql.Writer.wait_for_done()
+          :ok
+        end)
+
+      assert Task.await(task, 15_000) == :ok
+
+      [[count: desc_count]] =
+        Sql.query!(
+          ChainSql,
+          "SELECT COUNT(*) AS count FROM blocks WHERE number >= 502 AND number <= 532",
+          []
+        )
+
+      assert desc_count == 31
+
+      # Verify prepare_state/2 also works cleanly when prev_block is still in Writer ETS ({:hash, ...} path)
+      pending_anchor_hash = :crypto.hash(:sha256, "r2f1-ets-anchor-501")
+
+      pending_anchor = %{
+        anchor
+        | header: %{anchor.header | block_hash: pending_anchor_hash}
+      }
+
+      :ets.insert(Chain, {501, pending_anchor_hash})
+      :ets.insert(Chain, {pending_anchor_hash, 501})
+      Model.Ets.put(ChainSql.Writer, pending_anchor_hash, pending_anchor)
+
+      desc_from_ets = %{
+        hd(descendants)
+        | header: %{hd(descendants).header | previous_block: pending_anchor_hash}
+      }
+
+      assert is_binary(ChainSql.prepare_state(desc_from_ets))
+      Model.Ets.remove(ChainSql.Writer, pending_anchor_hash)
+    after
+      TestHelper.reset()
+    end
+  end
+
+  test "R2-F3: do_put_new_block_in_tx returns false on constraint error and raises on non-constraint error" do
+    TestHelper.reset()
+    Chain.Pool.flush()
+    ChainSql.Writer.wait_for_done()
+    %Block{} = base = Chain.with_peak(& &1)
+    encoded_state = ChainSql.prepare_state(base)
+    encoded_data = ChainSql.prepare_data(base)
+
+    # Duplicate hash (UNIQUE constraint) returns false
+    refute ChainSql.do_put_new_block_in_tx(Db.Default, base, encoded_state, encoded_data)
+
+    # Non-constraint SQLite error (read-only/missing table in fresh in-memory DB) raises
+    {:ok, empty_db} = Sqlitex.Server.start_link(~c":memory:")
+
+    try do
+      assert_raise RuntimeError, ~r/do_put_new_block_in_tx failed/, fn ->
+        ChainSql.do_put_new_block_in_tx(empty_db, base, encoded_state, encoded_data)
+      end
+    after
+      GenServer.stop(empty_db)
+    end
+  end
 end

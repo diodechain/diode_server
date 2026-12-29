@@ -519,9 +519,17 @@ defmodule Chain do
          validate_fast?,
          {_status, last_added, added_tx_hashes, count}
        ) do
-    if count > 0 and rem(count, 500) == 0 do
-      :erlang.garbage_collect()
-    end
+    added_tx_hashes =
+      if count > 0 and rem(count, 500) == 0 do
+        if added_tx_hashes != [] do
+          Chain.Pool.remove_transactions(added_tx_hashes)
+        end
+
+        :erlang.garbage_collect()
+        []
+      else
+        added_tx_hashes
+      end
 
     block_hash = Block.hash(nextblock)
 

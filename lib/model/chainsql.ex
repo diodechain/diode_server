@@ -45,22 +45,28 @@ defmodule Model.ChainSql do
     def submit_new_block(block) do
       Ets.put(__MODULE__, Block.hash(block), block)
 
-      if Ets.size(__MODULE__) > @write_buffer_high_water or ChainSql.is_jumpblock(block) do
-        IO.puts("block write buffer pause")
-        GenServer.call(__MODULE__, {:submit, {:hash, Block.hash(block)}}, :infinity)
-      else
-        task =
-          spawn(fn ->
-            Process.link(Process.whereis(__MODULE__))
-            encoded_state = ChainSql.prepare_state(block)
-            encoded_data = ChainSql.prepare_data(block)
+      cond do
+        ChainSql.is_jumpblock(block) ->
+          IO.puts("block write buffer pause")
+          GenServer.call(__MODULE__, {:submit_and_flush, {:hash, Block.hash(block)}}, :infinity)
 
-            receive do
-              :fetch -> send(__MODULE__, {self(), encoded_state, encoded_data})
-            end
-          end)
+        Ets.size(__MODULE__) > @write_buffer_high_water ->
+          IO.puts("block write buffer pause")
+          GenServer.call(__MODULE__, {:submit, {:hash, Block.hash(block)}}, :infinity)
 
-        cast({:submit, {:task, Block.hash(block), task}})
+        true ->
+          task =
+            spawn(fn ->
+              Process.link(Process.whereis(__MODULE__))
+              encoded_state = ChainSql.prepare_state(block)
+              encoded_data = ChainSql.prepare_data(block)
+
+              receive do
+                :fetch -> send(__MODULE__, {self(), encoded_state, encoded_data})
+              end
+            end)
+
+          cast({:submit, {:task, Block.hash(block), task}})
       end
     end
 
@@ -96,8 +102,16 @@ defmodule Model.ChainSql do
     @impl true
     def init(state = %Writer{}) do
       # ensuring after a writer crash that all pending blocks are still
-      # written
-      for hash <- Ets.keys(__MODULE__) do
+      # written in ascending block number order so jumpblocks precede descendants
+      pending =
+        Ets.keys(__MODULE__)
+        |> Enum.map(fn hash -> {hash, peek(hash)} end)
+        |> Enum.sort_by(fn
+          {_hash, %Block{} = block} -> Block.number(block)
+          {_hash, _} -> 0
+        end)
+
+      for {hash, _block} <- pending do
         GenServer.cast(self(), {:submit, {:hash, hash}})
       end
 
@@ -122,6 +136,10 @@ defmodule Model.ChainSql do
       {:reply, :ok, write(%Writer{state | blocks: blocks ++ [block]})}
     end
 
+    def handle_call({:submit_and_flush, block}, _from, state = %Writer{blocks: blocks}) do
+      {:reply, :ok, flush_all(%Writer{state | blocks: blocks ++ [block]})}
+    end
+
     def handle_call(:wait_for_done, _from, state = %Writer{blocks: []}) do
       {:reply, :ok, state}
     end
@@ -129,6 +147,9 @@ defmodule Model.ChainSql do
     def handle_call(:wait_for_done, _from, state = %Writer{}) do
       {:reply, :more, write(state)}
     end
+
+    defp flush_all(%Writer{blocks: []} = state), do: state
+    defp flush_all(%Writer{} = state), do: state |> write() |> flush_all()
 
     @impl true
     def handle_cast({:submit, block}, state = %Writer{blocks: blocks}) do
@@ -367,10 +388,25 @@ defmodule Model.ChainSql do
         put_transactions(db, block)
         true
 
-      {:error, _some} ->
-        false
+      {:error, reason} ->
+        if constraint_error?(reason) do
+          false
+        else
+          raise "ChainSql.do_put_new_block_in_tx failed: #{inspect(reason)}"
+        end
     end
   end
+
+  defp constraint_error?({:constraint, _}), do: true
+
+  defp constraint_error?({:sqlite_error, msg}) when is_list(msg) or is_binary(msg) do
+    msg
+    |> to_string()
+    |> String.downcase()
+    |> String.contains?("constraint")
+  end
+
+  defp constraint_error?(_), do: false
 
   @spec put_block(Chain.Block.t()) :: Chain.Block.t()
   def put_block(block) do
@@ -750,7 +786,13 @@ defmodule Model.ChainSql do
           x -> nr - x + 1
         end
 
-      [prev_hash, prev_state] = BlockProcess.fetch(prev, [:hash, :state])
+      prev_hash = Chain.blockhash(prev)
+
+      prev_state =
+        case Writer.peek(prev_hash) do
+          %Block{header: %{state_hash: %Chain.State{} = s}} -> s
+          _ -> BlockProcess.fetch_state(prev_hash)
+        end
 
       {prev_hash, Chain.State.difference(prev_state, state)}
       |> BertInt.encode_zstd!(level)
