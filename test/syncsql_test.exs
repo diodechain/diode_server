@@ -665,6 +665,14 @@ defmodule SyncSqlTest do
     oldest = hd(blocks_asc)
     peak = List.last(blocks_asc)
 
+    # Dropping an unconsumed stream must not create any spill file
+    _unconsumed = SyncSql.resolve(%{oldest: oldest, peak: peak})
+
+    tmp_after_unconsumed =
+      Path.wildcard(Path.join(System.tmp_dir!(), "diode_sync_resolve_*.bin")) |> MapSet.new()
+
+    assert tmp_after_unconsumed == tmp_before
+
     # Full stream preserves exact ascending order
     resolved = SyncSql.resolve(%{oldest: oldest, peak: peak}) |> Enum.to_list()
     assert length(resolved) == count
