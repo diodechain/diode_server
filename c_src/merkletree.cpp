@@ -1,7 +1,5 @@
 #include "merkletree.hpp"
 #include <cassert>
-#include <iostream>
-#include <chrono>
 
 extern "C" {
 #include "sha.h"
@@ -133,12 +131,6 @@ void to_erl_ext(bin_t &binary, uint256_t *values, int n) {
     binary.push_back(106);
 }
 
-uint256_t signature(Leaf &leaf, bin_t &binary_buffer) {
-    binary_buffer.clear();
-    leaf.to_erl_ext(binary_buffer);
-    return hash(binary_buffer);
-}
-
 uint256_t signature(uint256_t &left, uint256_t &right, bin_t &binary_buffer) {
     binary_buffer.clear();
     to_erl_ext(binary_buffer, left, right);
@@ -152,15 +144,6 @@ void map_delete(pair_list_t &map, const SmallKey &key) {
             return;
         }
     }
-}
-
-bool map_contains(pair_list_t &map, const SmallKey &key) {
-    for (pair_t *pair : map) {
-        if (pair->key == key) {
-            return true;
-        }
-    }
-    return false;
 }
 
 pair_t* map_get(pair_list_t &map, const SmallKey &key) {
@@ -224,11 +207,6 @@ ItemId Tree::fork_for_write_nolock(ItemId id) {
         return id;
     }
     return pool->clone_for_fork_nolock(id, *this);
-}
-
-ItemId Tree::fork_for_write(ItemId id) {
-    auto lock = pool->lock_pool();
-    return fork_for_write_nolock(id);
 }
 
 static void item_each_nolock(const ItemPool *pool, const Item *item, std::function<void(pair_t &)> &func) {
@@ -537,11 +515,6 @@ ItemId Tree::update_merkle_hash_count_nolock(ItemId item_id, bin_t &binary_buffe
         }
         throw;
     }
-}
-
-ItemId Tree::update_merkle_hash_count(ItemId item_id, bin_t &binary_buffer) {
-    auto lock = pool->lock_pool();
-    return update_merkle_hash_count_nolock(item_id, binary_buffer);
 }
 
 uint256_t Tree::root_hash() {

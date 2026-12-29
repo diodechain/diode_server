@@ -1,7 +1,7 @@
 [
   otp_app: Diode,
   max_score: 0,
-  max_test_only: 45,
+  max_test_only: 35,
   ignore: [
     # Mix tasks are invoked by task name rather than direct Elixir calls
     "path:lib/mix/tasks/**"

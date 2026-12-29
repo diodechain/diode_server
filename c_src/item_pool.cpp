@@ -44,11 +44,6 @@ Item *ItemPool::get(ItemId id) {
     return get_nolock(id);
 }
 
-const Item *ItemPool::get(ItemId id) const {
-    std::lock_guard<std::recursive_mutex> lock(mtx);
-    return get_nolock(id);
-}
-
 void ItemPool::incr_ref_nolock(ItemId id) {
     if (id == kItemNull) {
         return;
@@ -100,11 +95,6 @@ ItemId ItemPool::alloc_leaf_nolock(Tree &tree, bool with_bucket) {
     return id;
 }
 
-ItemId ItemPool::alloc_leaf(Tree &tree) {
-    std::lock_guard<std::recursive_mutex> lock(mtx);
-    return alloc_leaf_nolock(tree);
-}
-
 ItemId ItemPool::create_root(Tree &tree) {
     std::lock_guard<std::recursive_mutex> lock(mtx);
     ItemId id = alloc_leaf_nolock(tree);
@@ -118,11 +108,6 @@ bool ItemPool::is_unique_nolock(ItemId id) const {
     }
     assert(id < refcnt.size());
     return refcnt[id] <= 1;
-}
-
-bool ItemPool::is_unique(ItemId id) const {
-    std::lock_guard<std::recursive_mutex> lock(mtx);
-    return is_unique_nolock(id);
 }
 
 ItemId ItemPool::clone_for_fork_nolock(ItemId id, Tree &tree) {
@@ -146,11 +131,6 @@ ItemId ItemPool::clone_for_fork_nolock(ItemId id, Tree &tree) {
     return nid;
 }
 
-ItemId ItemPool::clone_for_fork(ItemId id, Tree &tree) {
-    std::lock_guard<std::recursive_mutex> lock(mtx);
-    return clone_for_fork_nolock(id, tree);
-}
-
 void ItemPool::set_left_nolock(ItemId parent, ItemId child) {
     Item *p = nodes[parent].get();
     if (p->left_id == child) {
@@ -161,11 +141,6 @@ void ItemPool::set_left_nolock(ItemId parent, ItemId child) {
     incr_ref_nolock(child);
 }
 
-void ItemPool::set_left(ItemId parent, ItemId child) {
-    std::lock_guard<std::recursive_mutex> lock(mtx);
-    set_left_nolock(parent, child);
-}
-
 void ItemPool::set_right_nolock(ItemId parent, ItemId child) {
     Item *p = nodes[parent].get();
     if (p->right_id == child) {
@@ -174,11 +149,6 @@ void ItemPool::set_right_nolock(ItemId parent, ItemId child) {
     decr_ref_nolock(p->right_id);
     p->right_id = child;
     incr_ref_nolock(child);
-}
-
-void ItemPool::set_right(ItemId parent, ItemId child) {
-    std::lock_guard<std::recursive_mutex> lock(mtx);
-    set_right_nolock(parent, child);
 }
 
 size_t ItemPool::live_nodes() const {
