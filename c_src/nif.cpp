@@ -14,6 +14,9 @@ extern "C" {
 #include <algorithm>
 #include <cstring>
 #include <cstdio>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -898,6 +901,19 @@ merkletree_nif_stats(ErlNifEnv *env, int argc, const ERL_NIF_TERM /*argv*/[])
     ERL_NIF_TERM shared_term = enif_make_int(env, shared);
     ERL_NIF_TERM resources_term = enif_make_int(env, res);
     return enif_make_tuple4(env, locked_term, orphans_term, shared_term, resources_term);
+}
+
+static ERL_NIF_TERM
+merkletree_malloc_trim(ErlNifEnv *env, int argc, const ERL_NIF_TERM /*argv*/[])
+{
+    if (argc != 0) {
+        return enif_make_badarg(env);
+    }
+#ifdef __GLIBC__
+    return enif_make_int(env, malloc_trim(0));
+#else
+    return enif_make_int(env, 0);
+#endif
 }
 
 static ERL_NIF_TERM
@@ -2667,6 +2683,7 @@ static ERL_NIF_TERM nif_guard(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[
 
 static ErlNifFunc nif_funcs[] = {
     {"count_zeros", 1, merkletree_count_zeros, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"malloc_trim_raw", 0, merkletree_malloc_trim, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"nif_stats_raw", 0, merkletree_nif_stats, 0},
     {"account_map_new", 0, nif_guard<account_map_new>, 0},
     {"account_map_clone", 1, nif_guard<account_map_clone>, ERL_NIF_DIRTY_JOB_CPU_BOUND},

@@ -22,10 +22,19 @@ defmodule ABI do
       # if is_dynamic(type) do
       if type in ["string", "bytes"] do
         # for dynamic types the decoded value in the header is the offset of the data
+        if value < 0 or value > byte_size(data) - 32 do
+          raise ArgumentError, "ABI dynamic offset out of range"
+        end
+
         base = binary_part(data, value, byte_size(data) - value)
         {len, rest} = decode("uint256", base)
-        slots = div(len, 32) + 1
-        binary_part(rest, slots * 32 - len, len)
+        slots = div(len + 31, 32)
+
+        if len < 0 or slots * 32 > byte_size(rest) do
+          raise ArgumentError, "ABI dynamic length out of range"
+        end
+
+        binary_part(rest, 0, len)
       else
         value
       end
@@ -40,7 +49,8 @@ defmodule ABI do
   # <<8, 195, 121, 160>> = ABI.encode_spec("Error", ["string"])
   def decode_revert(
         <<8, 195, 121, 160, 32::unsigned-size(256), length::unsigned-size(256), rest::binary>>
-      ) do
+      )
+      when length <= byte_size(rest) do
     {:evmc_revert, binary_part(rest, 0, length)}
   end
 

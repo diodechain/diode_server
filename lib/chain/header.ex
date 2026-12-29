@@ -25,15 +25,16 @@ defmodule Chain.Header do
         }
 
   # egg is everything but the miner_signature and the block hash, it is required to create the miner_signature
-  defp encode_egg(
-         %Chain.Header{
-           previous_block: prev_block,
-           transaction_hash: tx_hash,
-           timestamp: timestamp,
-           number: number,
-           nonce: nonce
-         } = header
-       ) do
+  @spec encode_egg(t()) :: binary()
+  def encode_egg(
+        %Chain.Header{
+          previous_block: prev_block,
+          transaction_hash: tx_hash,
+          timestamp: timestamp,
+          number: number,
+          nonce: nonce
+        } = header
+      ) do
     term = [
       prev_block,
       state_hash(header),

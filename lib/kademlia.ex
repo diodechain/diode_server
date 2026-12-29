@@ -182,11 +182,6 @@ defmodule Kademlia do
     fun.(from, state)
   end
 
-  def handle_call({:append, key, value, _store_self}, _from, queue) do
-    KademliaSql.append!(key, value)
-    {:reply, :ok, queue}
-  end
-
   @impl true
   def handle_info(:save, state) do
     spawn(fn -> Chain.store_file(Diode.data_dir(@storage_file), state, true) end)
@@ -416,10 +411,6 @@ defmodule Kademlia do
     call(fn _from, _state ->
       {:reply, :ok, %Kademlia{network: KBuckets.new()}}
     end)
-  end
-
-  def append(key, value, store_self \\ false) do
-    GenServer.call(__MODULE__, {:append, key, value, store_self})
   end
 
   # -------------------------------------------------------------------------------------

@@ -90,12 +90,6 @@ defmodule Contract.Registry do
     |> :binary.decode_unsigned()
   end
 
-  def submit_ticket_raw_tx(ticket) do
-    Shell.transaction(Diode.miner(), Diode.registry_address(), "SubmitTicketRaw", ["bytes32[]"], [
-      ticket
-    ])
-  end
-
   defp call(name, types, values, blockRef) do
     {ret, _gas} = Shell.call(Diode.registry_address(), name, types, values, blockRef: blockRef)
     ret
