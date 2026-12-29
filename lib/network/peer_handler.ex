@@ -159,8 +159,8 @@ defmodule Network.PeerHandler do
           {:ssl, _socket, msg} ->
             msg = decode(msg)
 
-            case hd(msg) do
-              @hello ->
+            case msg do
+              [@hello, _server, _genesis_hash] ->
                 handle_msg(msg, state)
 
               _ ->
@@ -292,9 +292,16 @@ defmodule Network.PeerHandler do
   end
 
   defp handle_msg([@publish, %Chain.Transaction{} = tx], state) do
-    if Chain.Transaction.valid?(tx) and Chain.Transaction.valid_chain_id?(tx) do
-      Chain.Pool.add_transaction(tx)
-      {[@response, @publish, "ok"], state}
+    within_gap? =
+      Chain.Transaction.valid?(tx) and
+        Chain.Transaction.valid_chain_id?(tx) and
+        Chain.with_peak_state(fn peak_state -> Chain.Pool.within_nonce_gap?(tx, peak_state) end)
+
+    if within_gap? do
+      case Chain.Pool.add_transaction(tx) do
+        {:error, _reason} -> {[@response, @publish, "error"], state}
+        _tx -> {[@response, @publish, "ok"], state}
+      end
     else
       {[@response, @publish, "error"], state}
     end
@@ -396,6 +403,7 @@ defmodule Network.PeerHandler do
   defp handle_msg([@response, @publish, "missing_parent", parent_hash], state) do
     case :queue.out(state.calls) do
       {:empty, _rest} ->
+        log(state, "ignoring unsolicited missing_parent response")
         {:noreply, state}
 
       {{:value, call}, rest} ->
@@ -601,8 +609,9 @@ defmodule Network.PeerHandler do
 
         {:noreply, %{state | calls: calls}}
 
-      {:empty, calls} ->
-        {:noreply, %{state | calls: calls}}
+      {:empty, _calls} ->
+        log(state, "ignoring unsolicited response: #{inspect(msg)}")
+        {:noreply, state}
     end
   end
 

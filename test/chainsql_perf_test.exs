@@ -122,38 +122,57 @@ defmodule ChainSqlPerfTest do
              3
            ]
 
-    # wait_for_done pops head (block 1) and replies :more
+    # wait_for_done flushes the queued items in FIFO order as ONE batched transaction
+    # (up to @write_batch_size items) and replies :more so the caller re-checks.
     assert {:reply, :more, state} =
              ChainSql.Writer.handle_call(:wait_for_done, {self(), make_ref()}, state)
 
-    assert {:ok, [[number: 1]]} =
+    for num <- 1..3 do
+      assert {:ok, [[number: ^num]]} =
+               Sqlitex.Server.query(db, "SELECT number FROM blocks WHERE hash = ?1",
+                 bind: [<<num::unsigned-size(256)>>]
+               )
+    end
+
+    assert :queue.is_empty(state.blocks)
+
+    # handle_cast(:write) on an empty queue is a no-op
+    {:noreply, state} = ChainSql.Writer.handle_cast(:write, state)
+
+    # Batching: 70 queued {:num, _} items are written 64 at a time, FIFO order preserved
+    many =
+      for num <- 10..79 do
+        hash = <<num::unsigned-size(256)>>
+        {:ok, _} = Sqlitex.Server.query(db, "INSERT INTO blocks (hash) VALUES (?1)", bind: [hash])
+
+        {:num,
+         %Block{
+           coinbase: <<0::160>>,
+           header: %Header{block_hash: hash, number: num, transaction_hash: Diode.hash("")}
+         }}
+      end
+
+    queued =
+      Enum.reduce(many, state, fn item, st -> %{st | blocks: :queue.in(item, st.blocks)} end)
+
+    {:noreply, after_first} = ChainSql.Writer.handle_cast(:write, queued)
+    assert :queue.len(after_first.blocks) == 6
+
+    assert {:ok, [[number: 73]]} =
              Sqlitex.Server.query(db, "SELECT number FROM blocks WHERE hash = ?1",
-               bind: [<<1::unsigned-size(256)>>]
+               bind: [<<73::unsigned-size(256)>>]
              )
 
     assert {:ok, [[number: nil]]} =
              Sqlitex.Server.query(db, "SELECT number FROM blocks WHERE hash = ?1",
-               bind: [<<2::unsigned-size(256)>>]
+               bind: [<<74::unsigned-size(256)>>]
              )
 
-    # handle_cast(:write) pops block 2 then block 3
-    {:noreply, state} = ChainSql.Writer.handle_cast(:write, state)
+    {:noreply, state} = ChainSql.Writer.handle_cast(:write, after_first)
 
-    assert {:ok, [[number: 2]]} =
+    assert {:ok, [[number: 79]]} =
              Sqlitex.Server.query(db, "SELECT number FROM blocks WHERE hash = ?1",
-               bind: [<<2::unsigned-size(256)>>]
-             )
-
-    assert {:ok, [[number: nil]]} =
-             Sqlitex.Server.query(db, "SELECT number FROM blocks WHERE hash = ?1",
-               bind: [<<3::unsigned-size(256)>>]
-             )
-
-    {:noreply, state} = ChainSql.Writer.handle_cast(:write, state)
-
-    assert {:ok, [[number: 3]]} =
-             Sqlitex.Server.query(db, "SELECT number FROM blocks WHERE hash = ?1",
-               bind: [<<3::unsigned-size(256)>>]
+               bind: [<<79::unsigned-size(256)>>]
              )
 
     assert {:reply, :ok, _} =

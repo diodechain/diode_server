@@ -11,6 +11,52 @@ defmodule Contract.Registry do
 
   def contract_value_slot(key, blockRef), do: value_slot(6, key, blockRef)
 
+  @doc """
+  Fast direct storage read matching `MinerValue(0, address)` without invoking the EVM.
+  Respects the chain's stake finality window (`struct Value { uint256 value; uint256 block; uint256 total; }`).
+  """
+  @spec miner_staked_value(<<_::160>> | Wallet.t(), any()) :: non_neg_integer
+  def miner_staked_value(address, blockRef) do
+    registry = Diode.registry_address()
+    key = Chain.State.normalize_address(address)
+
+    BlockProcess.with_block(blockRef, fn
+      nil ->
+        0
+
+      block ->
+        state = Chain.Block.state(block)
+        slot = hash_slot_binary(5, key)
+        block_num = Chain.Block.number(block)
+        finality = ChainDefinition.stake_finality_blocks(block_num)
+
+        pending =
+          state
+          |> Chain.State.storage_value(registry, slot)
+          |> :binary.decode_unsigned()
+
+        pending_block =
+          if pending > 0 do
+            state
+            |> Chain.State.storage_value(registry, badd(slot, 1))
+            |> :binary.decode_unsigned()
+          else
+            0
+          end
+
+        total =
+          state
+          |> Chain.State.storage_value(registry, badd(slot, 2))
+          |> :binary.decode_unsigned()
+
+        if pending > 0 and block_num - pending_block >= finality do
+          pending + total
+        else
+          total
+        end
+    end)
+  end
+
   defp value_slot(base, key, blockRef) do
     registry = Diode.registry_address()
 

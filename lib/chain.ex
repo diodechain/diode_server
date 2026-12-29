@@ -416,6 +416,33 @@ defmodule Chain do
     end)
   end
 
+  def handle_call(
+        {:add_block_bulk, block_hash, parent_hash},
+        _from,
+        state = %Chain{peak_hash: peak_hash}
+      ) do
+    [peak_total_difficulty] = BlockProcess.fetch(peak_hash, [:total_difficulty])
+
+    [total_difficulty, number, epoch] =
+      BlockProcess.fetch(block_hash, [:total_difficulty, :number, :epoch])
+
+    if peak_hash != parent_hash and total_difficulty <= peak_total_difficulty do
+      {:reply, :stored, state}
+    else
+      if peak_hash == parent_hash do
+        Stats.incr(:block_cnt)
+        ChainSql.put_block_number(block_hash)
+        ets_add_placeholder(block_hash, number)
+      else
+        ChainSql.put_peak(block_hash)
+        ets_apply_reorg(block_hash, number, state.peak_num)
+      end
+
+      :persistent_term.put(:epoch, epoch)
+      {:reply, :added, %{state | peak_hash: block_hash, peak_num: number}}
+    end
+  end
+
   def handle_call({:call, fun}, from, state) when is_function(fun) do
     fun.(state, from)
   end
@@ -445,25 +472,57 @@ defmodule Chain do
 
   defp do_import_blocks(blocks, validate_fast?) do
     # replay block backup list
-    {lastblock, _count} =
-      Enum.reduce_while(blocks, {:ok, 0}, &do_import_blocks_reduce(&1, validate_fast?, &2))
+    {lastblock, last_added, added_tx_hashes, _count} =
+      Enum.reduce_while(
+        blocks,
+        {:ok, nil, [], 0},
+        &do_import_blocks_reduce(&1, validate_fast?, &2)
+      )
+
+    if last_added != nil do
+      if added_tx_hashes != [] do
+        Chain.Pool.remove_transactions(added_tx_hashes)
+      end
+
+      PubSub.publish(:rpc, {:rpc, :block, last_added})
+      GenServer.cast(Chain.Worker, :update)
+    end
 
     finish_sync()
     lastblock
   end
 
-  defp do_import_blocks_reduce(nil, validate_fast?, {status, count}) do
+  defp do_import_blocks_reduce(
+         nil,
+         validate_fast?,
+         {status, last_added, added_tx_hashes, count}
+       ) do
     _ = validate_fast?
     Logger.warning("Chain.import_blocks: skipping nil entry in block stream (count=#{count})")
-    {:cont, {status, count}}
+    {:cont, {status, last_added, added_tx_hashes, count}}
   end
 
-  defp do_import_blocks_reduce(nextblock, validate_fast?, {_status, count}) do
-    :erlang.garbage_collect()
+  defp do_import_blocks_reduce(
+         nextblock,
+         validate_fast?,
+         {_status, last_added, added_tx_hashes, count}
+       ) do
+    added_tx_hashes =
+      if count > 0 and rem(count, 500) == 0 do
+        if added_tx_hashes != [] do
+          Chain.Pool.remove_transactions(added_tx_hashes)
+        end
+
+        :erlang.garbage_collect()
+        []
+      else
+        added_tx_hashes
+      end
+
     block_hash = Block.hash(nextblock)
 
     if block_by_hash?(block_hash) do
-      {:cont, {block_hash, count + 1}}
+      {:cont, {block_hash, last_added, added_tx_hashes, count + 1}}
     else
       validate_fast? =
         validate_fast? and count > 10 and rem(Block.number(nextblock), 100) != 0
@@ -473,15 +532,27 @@ defmodule Chain do
         %Chain.Block{} = block ->
           case import_blocks_resolve_hash(block, nextblock) do
             <<h::binary-size(32)>> ->
-              add_block(h, false, false)
-              {:cont, {h, count + 1}}
+              case add_block_bulk(h, Block.parent_hash(block)) do
+                :added ->
+                  tx_hashes =
+                    Enum.reduce(
+                      Block.transactions(block),
+                      added_tx_hashes,
+                      &[Transaction.hash(&1) | &2]
+                    )
+
+                  {:cont, {h, h, tx_hashes, count + 1}}
+
+                :stored ->
+                  {:cont, {h, last_added, added_tx_hashes, count + 1}}
+              end
 
             nil ->
               Logger.error(
                 "Chain.import_blocks: missing block_hash after validate (number=#{Block.number(nextblock)})"
               )
 
-              {:halt, {{:missing_block_hash, block}, count}}
+              {:halt, {{:missing_block_hash, block}, last_added, added_tx_hashes, count}}
           end
 
         nonblock ->
@@ -490,9 +561,13 @@ defmodule Chain do
             Block.printable(nextblock)
           ])
 
-          {:halt, {nonblock, count}}
+          {:halt, {nonblock, last_added, added_tx_hashes, count}}
       end
     end
+  end
+
+  defp add_block_bulk(block_hash, parent_hash) do
+    GenServer.call(__MODULE__, {:add_block_bulk, block_hash, parent_hash}, :infinity)
   end
 
   # Fast validation (validate(..., true)) uses finalize_header(..., true) which does not
