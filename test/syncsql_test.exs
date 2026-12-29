@@ -7,7 +7,7 @@ defmodule SyncSqlTest do
   alias Chain.{Block, Header}
   alias Model.{Sql, SyncSql}
 
-  defp make_block(num, hash, parent_hash, sig \\ <<1, 2, 3, 4>>) do
+  defp make_block(num, hash, parent_hash, sig \\ <<1::520>>) do
     %Block{
       coinbase: nil,
       header: %Header{
@@ -106,7 +106,7 @@ defmodule SyncSqlTest do
       for i <- 1..520 do
         hash = :crypto.hash(:sha256, "purge_valid_#{i}")
         prev = :crypto.hash(:sha256, "purge_valid_#{i - 1}")
-        make_block(1000 + i, hash, prev, <<1, 2, 3, 4>>)
+        make_block(1000 + i, hash, prev, <<1::520>>)
       end
 
     invalid_blocks =
