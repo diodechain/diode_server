@@ -228,9 +228,95 @@ int test_difference_stress() {
     return 0;
 }
 
+extern void to_erl(bin_t &binary, bin_t &value);
+
+int test_security_hardening() {
+    // 1. Forked tree collapse must not corrupt parent sharing ItemPool
+    Tree a;
+    std::vector<bin_t> keys;
+    for (int i = 0; i < 17; i++) {
+        bin_t k(32, 0);
+        k[31] = static_cast<uint8_t>(i);
+        uint256_t v;
+        v.value[31] = static_cast<uint8_t>(i + 1);
+        a.insert_item(k, v);
+        keys.push_back(k);
+    }
+    uint256_t a_hash_before = a.root_hash();
+
+    Tree b(a);
+    b.delete_item(keys[0]);
+    uint256_t b_hash = b.root_hash();
+    uint256_t a_hash_after = a.root_hash();
+
+    if (a_hash_before != a_hash_after || a.size() != 17 || b.size() != 16) {
+        std::cout << "security: forked collapse corrupted parent tree!" << std::endl;
+        return 1;
+    }
+
+    Tree fresh;
+    for (int i = 1; i < 17; i++) {
+        uint256_t v;
+        v.value[31] = static_cast<uint8_t>(i + 1);
+        fresh.insert_item(keys[i], v);
+    }
+    if (b_hash != fresh.root_hash()) {
+        std::cout << "security: forked collapsed root mismatch!" << std::endl;
+        return 1;
+    }
+
+    // 2. bits_t supports 256 bits and rejects bit 257 cleanly
+    bits_t bits;
+    for (int i = 0; i < 256; i++) {
+        bits.push_back((i % 2) == 1);
+    }
+    bool threw = false;
+    try {
+        bits.push_back(true);
+    } catch (const std::length_error &) {
+        threw = true;
+    }
+    if (!threw) {
+        std::cout << "security: bits_t did not reject bit 257!" << std::endl;
+        return 1;
+    }
+
+    // 3. Long key (>255 bytes) ETF encoding must not truncate length byte
+    bin_t out;
+    bin_t long_key(300, 0xAB);
+    to_erl(out, long_key);
+    if (out.size() != 5 + 300 || out[0] != 109 ||
+        out[1] != 0 || out[2] != 0 || out[3] != 1 || out[4] != 44) {
+        std::cout << "security: to_erl truncated >255-byte key length!" << std::endl;
+        return 1;
+    }
+
+    // 4. Forked dirty root_hash consistency across sibling forks
+    Tree parent;
+    for (int i = 0; i < 32; i++) {
+        bin_t k(32, 0);
+        k[30] = static_cast<uint8_t>(i);
+        uint256_t v;
+        v.value[31] = static_cast<uint8_t>(i + 1);
+        parent.insert_item(k, v);
+    }
+    Tree c1(parent);
+    Tree c2(parent);
+    if (c1.root_hash() != c2.root_hash() || parent.root_hash() != c1.root_hash()) {
+        std::cout << "security: dirty fork root_hash mismatch!" << std::endl;
+        return 1;
+    }
+
+    std::cout << "security_hardening ok" << std::endl;
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
     if (argc > 1 && argv[1] == std::string("diffstress")) {
         return test_difference_stress();
+    }
+    if (argc > 1 && argv[1] == std::string("security")) {
+        return test_security_hardening();
     }
 
     if (argc > 1 && argv[1] == std::string("bench")) {
@@ -255,6 +341,7 @@ int main(int argc, char *argv[]) {
     if (test2(1000000, "0x3f7fc2e10181d3936167cf16dbb8efd40f9d8703402c630a95eb1182bd0dcc70")) return 1;
     if (test4(1024)) return 1;
     if (test_difference_stress()) return 1;
+    if (test_security_hardening()) return 1;
     return 0;
 }
 

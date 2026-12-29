@@ -15,6 +15,7 @@ extern "C" {
 #include <cstring>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -205,8 +206,27 @@ struct CompactStorage {
     std::vector<StorageSlot> slots;
     // Cached storage root; filled on uncompact seed or first hash. Writes materialize
     // into a live trie and drop this shared_ptr (parent clones keep a valid cache).
+    mutable std::mutex root_mtx;
     mutable uint256_t root_hash;
     mutable bool has_root = false;
+
+    CompactStorage() = default;
+
+    CompactStorage(const CompactStorage &other) : slots(other.slots) {
+        std::lock_guard<std::mutex> lock(other.root_mtx);
+        root_hash = other.root_hash;
+        has_root = other.has_root;
+    }
+
+    CompactStorage &operator=(const CompactStorage &other) {
+        if (this != &other) {
+            std::scoped_lock lock(root_mtx, other.root_mtx);
+            slots = other.slots;
+            root_hash = other.root_hash;
+            has_root = other.has_root;
+        }
+        return *this;
+    }
 };
 
 struct AccountEntry {
@@ -278,6 +298,7 @@ static void __attribute__((unused)) invalidate_compact_root(AccountEntry &entry)
         return;
     }
     ensure_unique_compact(entry);
+    std::lock_guard<std::mutex> lock(entry.compact_storage->root_mtx);
     entry.compact_storage->has_root = false;
 }
 
@@ -492,7 +513,9 @@ static bool decode_ext_uint256(const uint8_t *data, size_t size, uint256_t &out)
         if (p + 4 > data + size) {
             return false;
         }
-        int32_t val = (int32_t)((p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]);
+        int32_t val = static_cast<int32_t>(
+            (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+            (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]));
         if (val < 0) {
             return false;
         }
@@ -785,7 +808,8 @@ make_proof(ErlNifEnv *env, proof_t& proof)
         case 2:
         {
             ERL_NIF_TERM ret;
-            if (!enif_binary_to_term(env, proof.term.data(), proof.term.size(), &ret, 0)) {
+            if (!enif_binary_to_term(env, proof.term.data(), proof.term.size(), &ret,
+                    ERL_NIF_BIN2TERM_SAFE)) {
                 return make_atom(env, "error");
             }
             return ret;
@@ -1201,6 +1225,10 @@ account_map_to_list(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         i++;
         ERL_NIF_TERM addr = make_binary(env, (uint8_t*)entry.first.value, 20);
         ERL_NIF_TERM account = account_entry_to_term(env, entry.second);
+        ERL_NIF_TERM exc;
+        if (enif_has_pending_exception(env, &exc)) {
+            return account;
+        }
         ERL_NIF_TERM pair = enif_make_tuple2(env, addr, account);
         list = enif_make_list_cell(env, pair, list);
         nif_loop_progress(env, i);
@@ -1254,14 +1282,18 @@ static bool storage_root_hash_for_entry(ErlNifEnv *env, const AccountEntry &entr
         Lock lock(empty_storage_tree);
         out = empty_storage_tree->shared_state->tree.root_hash();
         if (entry.compact_storage) {
+            std::lock_guard<std::mutex> root_lock(entry.compact_storage->root_mtx);
             entry.compact_storage->root_hash = out;
             entry.compact_storage->has_root = true;
         }
         return true;
     }
-    if (entry.compact_storage->has_root) {
-        out = entry.compact_storage->root_hash;
-        return true;
+    {
+        std::lock_guard<std::mutex> root_lock(entry.compact_storage->root_mtx);
+        if (entry.compact_storage->has_root) {
+            out = entry.compact_storage->root_hash;
+            return true;
+        }
     }
     Tree temp;
     size_t i = 0;
@@ -1271,8 +1303,11 @@ static bool storage_root_hash_for_entry(ErlNifEnv *env, const AccountEntry &entr
         nif_loop_progress(env, progress_base + i);
     }
     out = temp.root_hash();
-    entry.compact_storage->root_hash = out;
-    entry.compact_storage->has_root = true;
+    {
+        std::lock_guard<std::mutex> root_lock(entry.compact_storage->root_mtx);
+        entry.compact_storage->root_hash = out;
+        entry.compact_storage->has_root = true;
+    }
     return true;
 }
 
@@ -1690,7 +1725,9 @@ static bool apply_storage_delta(ErlNifEnv *env, AccountEntry &entry, ERL_NIF_TER
     }
 
     ErlNifMapIterator iter;
-    enif_map_iterator_create(env, state_map, &iter, ERL_NIF_MAP_ITERATOR_FIRST);
+    if (!enif_map_iterator_create(env, state_map, &iter, ERL_NIF_MAP_ITERATOR_FIRST)) {
+        return false;
+    }
 
     ERL_NIF_TERM slot_key, slot_delta;
     while (enif_map_iterator_get_pair(env, &iter, &slot_key, &slot_delta)) {
@@ -2024,9 +2061,12 @@ account_map_storage_roots(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
             temp.insert_item(slot.key, slot.value);
             nif_loop_progress(env, i);
         }
-        if (!entry.compact_storage->has_root) {
-            entry.compact_storage->root_hash = temp.root_hash();
-            entry.compact_storage->has_root = true;
+        {
+            std::lock_guard<std::mutex> root_lock(entry.compact_storage->root_mtx);
+            if (!entry.compact_storage->has_root) {
+                entry.compact_storage->root_hash = temp.root_hash();
+                entry.compact_storage->has_root = true;
+            }
         }
         return make_tree_roots_blob(env, temp);
     }
@@ -2125,7 +2165,9 @@ static bool parse_compact_storage(ErlNifEnv *env, ERL_NIF_TERM storage_term,
              strcmp(atom, "Elixir.MapMerkleTree") == 0)) {
             ERL_NIF_TERM key, value;
             ErlNifMapIterator iter;
-            enif_map_iterator_create(env, elems[2], &iter, ERL_NIF_MAP_ITERATOR_FIRST);
+            if (!enif_map_iterator_create(env, elems[2], &iter, ERL_NIF_MAP_ITERATOR_FIRST)) {
+                return false;
+            }
 
             while (enif_map_iterator_get_pair(env, &iter, &key, &value)) {
                 ErlNifBinary key_binary, value_binary;
@@ -2470,7 +2512,9 @@ account_map_uncompact_state(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     } else {
         ERL_NIF_TERM key, value;
         ErlNifMapIterator iter;
-        enif_map_iterator_create(env, argv[0], &iter, ERL_NIF_MAP_ITERATOR_FIRST);
+        if (!enif_map_iterator_create(env, argv[0], &iter, ERL_NIF_MAP_ITERATOR_FIRST)) {
+            return uncompact_state_fail(env, nullptr, am);
+        }
 
         while (enif_map_iterator_get_pair(env, &iter, &key, &value)) {
             i++;
@@ -2485,6 +2529,7 @@ account_map_uncompact_state(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
             }
 
             if (parsed.has_compact_root_hash && parsed.entry.compact_storage) {
+                std::lock_guard<std::mutex> root_lock(parsed.entry.compact_storage->root_mtx);
                 parsed.entry.compact_storage->root_hash = parsed.compact_root_hash;
                 parsed.entry.compact_storage->has_root = true;
             }
