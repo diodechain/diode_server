@@ -639,7 +639,7 @@ defmodule Model.ChainSql do
     with [[hash: hash]] <-
            query!(__MODULE__, "SELECT hash FROM blocks WHERE number = ?1", bind: [to - 1]),
          {:ok, binary} <- File.read(prefetch_name(to, hash)) do
-      [:erlang.binary_to_term(binary)]
+      [BertInt.safe_binary_to_term!(binary)]
     else
       _ ->
         {:ok, db} = Sql.start_database(Db.Default)
