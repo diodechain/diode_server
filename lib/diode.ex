@@ -438,6 +438,10 @@ defmodule Diode do
       :erlang.garbage_collect(pid)
     end
 
-    Logger.info("Garbage collect before: #{before} after: #{:erlang.memory(:total)}")
+    trimmed = CMerkleTree.malloc_trim()
+
+    Logger.info(
+      "Garbage collect before: #{before} after: #{:erlang.memory(:total)} malloc_trim: #{trimmed}"
+    )
   end
 end

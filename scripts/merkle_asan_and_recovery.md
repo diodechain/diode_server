@@ -9,7 +9,7 @@ make test-asan    # C++ harness: full test + difference_stress (30 rounds)
 make nif-asan     # builds ../priv/merkletree_nif.asan.so
 ```
 
-`test-asan` sets `ASAN_OPTIONS=detect_leaks=0` because slab memory held in `GlobalStripePool` at process exit is reported as leaks by LeakSanitizer (benign for this allocator design).
+`test-asan` enables LeakSanitizer (`ASAN_OPTIONS=detect_leaks=1`) on Linux since `PreAllocator` frees stripes on destruction (no process-global `GlobalStripePool`).
 
 `CMerkleTree.nif_stats/0` returns `{locked_states, pending_orphans, shared_states, resources}`; pending orphans should stay at 0 after GC in leak regression tests (`mix nif.leak.quick`).
 
