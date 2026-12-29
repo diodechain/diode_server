@@ -239,6 +239,81 @@ defmodule EvmTest do
     |> Enum.map(&Chain.Transaction.from_rlp/1)
   end
 
+  test "reverted top-level transaction and reverted internal value CALL roll back state mutations" do
+    from_wallet = Wallet.new()
+    priv = Wallet.privkey!(from_wallet)
+    miner = Wallet.new()
+    block = %Chain.Block{header: %Chain.Header{number: 1}, coinbase: miner}
+
+    # Reverted contract: PUSH1 0 PUSH1 0 REVERT (returns 0 bytes, reverts)
+    revert_code = <<0x60, 0x00, 0x60, 0x00, 0xFD>>
+    revert_addr = <<0x50, 0::152>>
+
+    # Caller contract: calls revert_addr with value=500, ignores return, then STOPs (succeeds).
+    # PUSH1 0 (retSize) PUSH1 0 (retOff) PUSH1 0 (argsSize) PUSH1 0 (argsOff)
+    # PUSH2 500 (value) PUSH20 revert_addr GAS CALL POP STOP
+    caller_code =
+      <<0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x61, 500::16, 0x73, revert_addr::binary,
+        0x5A, 0xF1, 0x50, 0x00>>
+
+    caller_addr = <<0x10, 0::152>>
+
+    state =
+      Chain.State.new()
+      |> Chain.State.set_account(
+        Wallet.address!(from_wallet),
+        Chain.Account.new(nonce: 0, balance: 1_000_000)
+      )
+      |> Chain.State.set_account(
+        caller_addr,
+        Chain.Account.new(nonce: 0, balance: 1_200, code: caller_code)
+      )
+      |> Chain.State.set_account(
+        revert_addr,
+        Chain.Account.new(nonce: 0, balance: 100, code: revert_code)
+      )
+
+    # 1. Top-level reverted tx WITHOUT caller-side State.clone must not leak value to target.
+    tx_top_revert =
+      %Transaction{
+        gasPrice: 1,
+        gasLimit: 100_000,
+        value: 250,
+        nonce: 0,
+        to: revert_addr,
+        chain_id: Diode.chain_id()
+      }
+      |> Transaction.sign(priv)
+
+    {:ok, state, %TransactionReceipt{msg: :evmc_revert, gas_used: gas_used}} =
+      Transaction.apply(tx_top_revert, block, state)
+
+    assert Chain.State.account(state, revert_addr).balance == 100
+    assert Chain.State.account(state, Wallet.address!(from_wallet)).nonce == 1
+
+    assert Chain.State.account(state, Wallet.address!(from_wallet)).balance ==
+             1_000_000 - gas_used
+
+    # 2. Succeeding outer call whose internal value CALL reverts must roll back the transfer
+    # (mirrors mainnet block #720,949 where 0x1000... -> 0x5000... reverted 600,000 DIODE).
+    tx_internal_revert =
+      %Transaction{
+        gasPrice: 0,
+        gasLimit: 1_000_000,
+        value: 0,
+        nonce: 1,
+        to: caller_addr,
+        chain_id: Diode.chain_id()
+      }
+      |> Transaction.sign(priv)
+
+    {:ok, state, %TransactionReceipt{msg: :ok}} =
+      Transaction.apply(tx_internal_revert, block, state)
+
+    assert Chain.State.account(state, caller_addr).balance == 1_200
+    assert Chain.State.account(state, revert_addr).balance == 100
+  end
+
   @doc """
   pragma solidity >=0.4.22 <0.6.0;
   contract Transfer {

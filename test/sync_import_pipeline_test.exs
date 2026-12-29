@@ -586,4 +586,65 @@ defmodule SyncImportPipelineTest do
       GenServer.stop(empty_db)
     end
   end
+
+  test "import_blocks promotes an existing alt block (number IS NULL) instead of skipping it" do
+    TestHelper.reset()
+    Chain.Pool.flush()
+    ChainSql.Writer.wait_for_done()
+
+    try do
+      base = Chain.with_peak(& &1)
+      base_hash = Block.hash(base)
+      base_num = Block.number(base)
+
+      Chain.Worker.work()
+      wait_for_peak(base_num + 1)
+      %Block{} = alt_block = Chain.with_peak(& &1)
+      alt_full = %{alt_block | header: %{alt_block.header | state_hash: Block.state(alt_block)}}
+      alt_wire = Block.export(alt_block)
+      alt_hash = Block.hash(alt_block)
+      alt_num = Block.number(alt_block)
+
+      Chain.Worker.work()
+      wait_for_peak(base_num + 2)
+      %Block{} = child_block = Chain.with_peak(& &1)
+      child_wire = Block.export(child_block)
+      child_hash = Block.hash(child_block)
+
+      encoded_state = ChainSql.prepare_state(alt_full)
+      encoded_data = ChainSql.prepare_data(alt_full)
+
+      # Rewind back to base (keeping exact genesis) and persist alt_block with number IS NULL
+      ChainSql.Writer.wait_for_done()
+
+      Sql.query!(Db.Default, "DELETE FROM transactions WHERE blhash IN (?1, ?2)",
+        bind: [alt_hash, child_hash]
+      )
+
+      Sql.query!(Db.Default, "DELETE FROM blocks WHERE number > ?1", bind: [base_num])
+      :ets.delete(Chain, alt_hash)
+      :ets.delete(Chain, alt_num)
+      :ets.delete(Chain, child_hash)
+      :ets.delete(Chain, alt_num + 1)
+      :sys.replace_state(Chain, fn st -> %{st | peak_hash: base_hash, peak_num: base_num} end)
+      assert Chain.peak() == base_num
+
+      assert ChainSql.do_put_new_block_in_tx(Db.Default, alt_full, encoded_state, encoded_data)
+      Chain.ets_add_alt(alt_full)
+      assert Chain.block_by_hash?(alt_hash) == true
+      assert ChainSql.block_number_by_hash(alt_hash) == true
+      assert Chain.blockhash(alt_num) == nil
+
+      # Importing [alt_wire, child_wire] must promote alt_block to normative instead of skipping it
+      assert is_binary(Chain.import_blocks([alt_wire, child_wire], false))
+      ChainSql.Writer.wait_for_done()
+
+      assert Chain.peak() == alt_num + 1
+      assert Chain.blockhash(alt_num) == alt_hash
+      assert ChainSql.block_number_by_hash(alt_hash) == alt_num
+      assert ChainSql.block_number_by_hash(child_hash) == alt_num + 1
+    after
+      TestHelper.reset()
+    end
+  end
 end

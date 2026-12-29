@@ -705,7 +705,8 @@ defmodule Evm do
       end
 
     task = %{task | chain_state: state}
-    {_code, evm2} = Task.call_contract(task, destination, kind, gas, value, input, salt)
+    call_task = %{task | chain_state: State.clone(state)}
+    {_code, evm2} = Task.call_contract(call_task, destination, kind, gas, value, input, salt)
     codeid = status_atom(evm2.msg)
 
     task =

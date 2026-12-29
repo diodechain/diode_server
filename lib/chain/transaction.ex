@@ -250,7 +250,7 @@ defmodule Chain.Transaction do
     acc = %{acc | balance: acc.balance + tx.value}
 
     new_state =
-      state
+      Chain.State.clone(state)
       |> Chain.State.set_account(from, from_acc)
       |> Chain.State.set_account(to(tx), acc)
 
