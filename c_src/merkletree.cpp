@@ -1,4 +1,5 @@
 #include "merkletree.hpp"
+#include <cassert>
 #include <iostream>
 #include <chrono>
 
@@ -395,11 +396,13 @@ void bucket_to_leaf(Item &item, Leaf& leaf, int i) {
 
 void Tree::bucket_to_leafes(Item &item, bin_t &binary_buffer) {
     // Single-pass pointer partition avoids 16x PreAllocator new/destroy churn per leaf.
+    assert(item.leaf_bucket->size() <= LEAF_SIZE);
     pair_t *buckets[LEAF_SIZE][LEAF_SIZE];
     size_t counts[LEAF_SIZE] = {0};
 
     for (pair_t *pair : *item.leaf_bucket) {
         int idx = hash_to_leafindex(*pair);
+        assert(counts[idx] < LEAF_SIZE);
         buckets[idx][counts[idx]++] = pair;
     }
 
@@ -718,11 +721,14 @@ void Tree::diff_visit(const Tree &other,
 }
 
 void Tree::difference(Tree &other, Tree &into) {
+    // Preserve one-way semantics (this \ other plus differing entries from this).
     // Collect under the pair of pool locks, then insert into `into` without holding
     // three ItemPool locks simultaneously.
     std::vector<pair_t> changed;
-    diff_visit(other, [&changed](const pair_t *a, const pair_t *b) {
-        changed.push_back(a ? *a : *b);
+    diff_visit(other, [&changed](const pair_t *a, const pair_t * /*b*/) {
+        if (a != nullptr) {
+            changed.push_back(*a);
+        }
     });
     for (pair_t &pair : changed) {
         into.insert_item(pair);

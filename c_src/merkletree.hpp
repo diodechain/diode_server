@@ -304,6 +304,7 @@ public:
             pool->get(root_id)->each(*this, func);
         }
     }
+    // One-way difference: inserts entries present in `this` that are absent or differ in `other`.
     void difference(Tree &other, Tree &into);
     // Symmetric subtree-pruning diff. Invokes cb(pair_in_this_or_null, pair_in_other_or_null)
     // exactly once for every key absent on one side or holding a different value.
