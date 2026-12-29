@@ -13,7 +13,7 @@ defmodule Contract.Registry do
 
   @doc """
   Fast direct storage read matching `MinerValue(0, address)` without invoking the EVM.
-  Respects the 3-block finality window (`struct Value { uint256 value; uint256 block; uint256 total; }`).
+  Respects the chain's stake finality window (`struct Value { uint256 value; uint256 block; uint256 total; }`).
   """
   @spec miner_staked_value(<<_::160>> | Wallet.t(), any()) :: non_neg_integer
   def miner_staked_value(address, blockRef) do
@@ -25,9 +25,10 @@ defmodule Contract.Registry do
         0
 
       block ->
-        state = BlockProcess.fetch_state(Chain.Block.hash(block))
+        state = Chain.Block.state(block)
         slot = hash_slot_binary(5, key)
         block_num = Chain.Block.number(block)
+        finality = ChainDefinition.stake_finality_blocks(block_num)
 
         pending =
           state
@@ -48,7 +49,7 @@ defmodule Contract.Registry do
           |> Chain.State.storage_value(registry, badd(slot, 2))
           |> :binary.decode_unsigned()
 
-        if pending > 0 and block_num - pending_block >= 3 do
+        if pending > 0 and block_num - pending_block >= finality do
           pending + total
         else
           total

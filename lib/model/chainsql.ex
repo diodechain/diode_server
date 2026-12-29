@@ -52,10 +52,11 @@ defmodule Model.ChainSql do
         task =
           spawn(fn ->
             Process.link(Process.whereis(__MODULE__))
-            ret = ChainSql.prepare_state(block)
+            encoded_state = ChainSql.prepare_state(block)
+            encoded_data = ChainSql.prepare_data(block)
 
             receive do
-              :fetch -> send(__MODULE__, {self(), ret})
+              :fetch -> send(__MODULE__, {self(), encoded_state, encoded_data})
             end
           end)
 
@@ -157,14 +158,18 @@ defmodule Model.ChainSql do
                 send(task, :fetch)
 
                 receive do
-                  {^task, encoded_state} -> {:new_block, block, encoded_state}
+                  {^task, encoded_state, encoded_data} ->
+                    {:new_block, block, encoded_state, encoded_data}
                 end
             end
 
           {:hash, hash} ->
             case peek(hash) do
-              nil -> :skip
-              block -> {:new_block, block, ChainSql.prepare_state(block)}
+              nil ->
+                :skip
+
+              block ->
+                {:new_block, block, ChainSql.prepare_state(block), ChainSql.prepare_data(block)}
             end
 
           {:num, block_ref} ->
@@ -182,8 +187,8 @@ defmodule Model.ChainSql do
 
               acc
 
-            {:new_block, block, encoded_state}, acc ->
-              ChainSql.do_put_new_block_in_tx(tx_db, block, encoded_state)
+            {:new_block, block, encoded_state, encoded_data}, acc ->
+              ChainSql.do_put_new_block_in_tx(tx_db, block, encoded_state, encoded_data)
               [Block.hash(block) | acc]
 
             :skip, acc ->
@@ -335,14 +340,17 @@ defmodule Model.ChainSql do
 
   def do_put_new_block(db, block, encoded_state \\ nil) do
     encoded_state = encoded_state || prepare_state(block)
+    encoded_data = prepare_data(block)
 
     with_transaction(
       db,
-      fn tx_db -> do_put_new_block_in_tx(tx_db, block, encoded_state) end
+      fn tx_db -> do_put_new_block_in_tx(tx_db, block, encoded_state, encoded_data) end
     )
   end
 
-  def do_put_new_block_in_tx(db, block, encoded_state) do
+  def do_put_new_block_in_tx(db, block, encoded_state, encoded_data \\ nil) do
+    encoded_data = encoded_data || prepare_data(block)
+
     query(
       db,
       "INSERT OR FAIL INTO blocks (hash, parent, miner, data, state) VALUES(?1, ?2, ?3, ?4, ?5)",
@@ -350,7 +358,7 @@ defmodule Model.ChainSql do
         Block.hash(block),
         Block.parent_hash(block),
         Block.miner(block) |> Wallet.pubkey!(),
-        Block.strip_state(block) |> BertInt.encode_zstd!(),
+        encoded_data,
         encoded_state
       ]
     )
