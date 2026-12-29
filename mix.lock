@@ -31,7 +31,7 @@
   "plug_crypto": {:hex, :plug_crypto, "2.2.1", "bd1d0358a2e2f5ffb818217e64c394f9d24ed191d862b7fa1bcce264ace2b8ea", [:mix], [], "hexpm", "4417ccbd8f85e627321cd07d2ab9c4b621f1fd883b9905af241f9b4b780b94b6"},
   "profiler": {:git, "https://github.com/dominicletz/profiler.git", "a9fedbad37abbb868ba38e1df710a0e93037d889", []},
   "ranch": {:hex, :ranch, "2.5.0", "2d320dac51b7591fde2c7a8310815413e83ec758eb85d6d2105e6c757edbfefc", [:make, :rebar3], [], "hexpm", "5b9f52f3200503d71e214799bbe0e53e3be60c03ed95fb5593c8b930f87c3f35"},
-  "sqlitex": {:git, "https://github.com/diodechain/sqlitex.git", "b2b73c7f8a94a48826f30a4da7a04f7bc2dd3ffe", []},
+  "sqlitex": {:git, "https://github.com/diodechain/sqlitex.git", "ec8b63a7e0227f29999b0a5beca3de110745fabe", []},
   "statistex": {:hex, :statistex, "1.1.1", "73612aa7f79e53c30569be065fd121e380f1cf57bc4c2da5b41be9246da18df9", [:mix], [], "hexpm", "310c4b49b34adf683de3103639006bed233ab54c08a4add65a531448e653857c"},
   "telemetry": {:hex, :telemetry, "1.4.3", "d0333fa869361e6833d6ff8e806ff4d8553fe1332fcce0af86c7381951a1dc2f", [:rebar3], [], "hexpm", "17a63581cf2e832a238287f5fe6811e8ca1f333249f1376ad653164a3c4770d4"},
   "while": {:hex, :while, "0.2.4", "f4d10d39704f9ed257d13054f64ccdd6de4b3068e0ce6ecc6ce6d3f0b3b4b6e3", [:mix], [], "hexpm", "62659f89c2cdb4b90d48eadc2fb967c59c96bdeff6506f345139f0558eedb9d5"},
