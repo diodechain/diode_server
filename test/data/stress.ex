@@ -1,2 +1,2 @@
-rpcs = File.read!("test/data/stress.json") |> Poison.decode!()
+rpcs = File.read!("test/data/stress.json") |> JSON.decode!()
 Network.Rpc.handle_jsonrpc(rpcs, [])

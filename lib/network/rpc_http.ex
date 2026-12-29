@@ -7,7 +7,7 @@ defmodule Network.RpcHttp do
   plug(
     Plug.Parsers,
     parsers: [:urlencoded, :json],
-    json_decoder: Poison
+    json_decoder: JSON
   )
 
   plug(:match)
@@ -65,7 +65,7 @@ defmodule Network.RpcHttp do
   end
 
   defp json_resp(conn, status, body) do
-    send_resp(conn, status, Poison.encode!(body))
+    send_resp(conn, status, JSON.encode!(body))
   end
 
   defp status_authorized?(conn) do

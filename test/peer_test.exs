@@ -65,7 +65,7 @@ defmodule PeerTest do
         {~c"http://localhost:#{rpc_port(num)}", [], ~c"application/json",
          ~c"{\"id\":1, \"method\":\"#{method}\", \"params\":[#{params}]}"},
         [timeout: 5000],
-        []
+        body_format: :binary
       )
 
     Json.decode!(body)
