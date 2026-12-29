@@ -16,10 +16,12 @@ defmodule Json do
   end
 
   def decode(binary) do
-    case Poison.decode(binary) do
+    case JSON.decode(binary) do
       {:ok, object} ->
         {:ok, do_decode(object)}
-        # other -> other
+
+      other ->
+        other
     end
   end
 

@@ -364,7 +364,7 @@ defmodule SecurityNetworkTest do
     assert {nil, 400, %{"code" => -32602}} = RpcWs.execute_rpc("eth_unsubscribe", [], [])
 
     batched_sub =
-      Poison.encode!([
+      JSON.encode!([
         %{"jsonrpc" => "2.0", "id" => 1, "method" => "eth_subscribe", "params" => ["syncing"]}
       ])
 
@@ -388,7 +388,7 @@ defmodule SecurityNetworkTest do
     Process.put(:rpc_inflight, fake_refs)
 
     req =
-      Poison.encode!(%{
+      JSON.encode!(%{
         "jsonrpc" => "2.0",
         "id" => 9,
         "method" => "eth_blockNumber",

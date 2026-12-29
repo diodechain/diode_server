@@ -32,13 +32,13 @@ defmodule Network.RpcWs do
   end
 
   def websocket_handle({:text, message}, state) do
-    with {:ok, message} <- Poison.decode(message) do
+    with {:ok, message} <- JSON.decode(message) do
       case message do
         %{"method" => method} when method in ["eth_subscribe", "eth_unsubscribe"] ->
           {_status, response} =
             Network.Rpc.handle_jsonrpc(message, extra: {__MODULE__, :execute_rpc})
 
-          {:reply, {:text, Poison.encode!(response)}, state}
+          {:reply, {:text, JSON.encode!(response)}, state}
 
         list when is_list(list) ->
           handle_ws_batch(message, list, state)
@@ -51,7 +51,7 @@ defmodule Network.RpcWs do
       end
     else
       _ ->
-        {:reply, {:text, Poison.encode!("what?")}, state}
+        {:reply, {:text, JSON.encode!("what?")}, state}
     end
   end
 
@@ -102,7 +102,7 @@ defmodule Network.RpcWs do
          _ -> false
        end) do
       resp =
-        Poison.encode!(%{
+        JSON.encode!(%{
           "jsonrpc" => "2.0",
           "id" => nil,
           "error" => %{
@@ -122,7 +122,7 @@ defmodule Network.RpcWs do
 
     if map_size(inflight) >= @max_inflight_rpcs do
       resp =
-        Poison.encode!(%{
+        JSON.encode!(%{
           "jsonrpc" => "2.0",
           "id" => if(is_map(message), do: message["id"], else: nil),
           "error" => %{"message" => "Too many concurrent requests", "code" => -32005}
@@ -137,7 +137,7 @@ defmodule Network.RpcWs do
           {_status, response} =
             Network.Rpc.handle_jsonrpc(message, extra: {__MODULE__, :execute_rpc})
 
-          send(pid, {:reply, {:text, Poison.encode!(response)}})
+          send(pid, {:reply, {:text, JSON.encode!(response)}})
         end)
 
       Process.put(:rpc_inflight, Map.put(inflight, ref, true))
@@ -190,7 +190,7 @@ defmodule Network.RpcWs do
               Network.Rpc.execute_rpc("eth_getBlockByHash", [block_hash, includeTransactions], [])
 
             {:text,
-             Poison.encode!(%{
+             JSON.encode!(%{
                "jsonrpc" => "2.0",
                "method" => "eth_subscription",
                "params" => %{
@@ -214,7 +214,7 @@ defmodule Network.RpcWs do
           end)
           |> Enum.map(fn {{:subs, id}, _} ->
             {:text,
-             Poison.encode!(%{
+             JSON.encode!(%{
                "jsonrpc" => "2.0",
                "method" => "eth_subscription",
                "params" => %{
