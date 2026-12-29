@@ -28,13 +28,13 @@ defmodule ABI do
 
         base = binary_part(data, value, byte_size(data) - value)
         {len, rest} = decode("uint256", base)
-        slots = div(len, 32) + 1
+        slots = div(len + 31, 32)
 
         if len < 0 or slots * 32 > byte_size(rest) do
           raise ArgumentError, "ABI dynamic length out of range"
         end
 
-        binary_part(rest, slots * 32 - len, len)
+        binary_part(rest, 0, len)
       else
         value
       end

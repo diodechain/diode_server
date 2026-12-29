@@ -914,8 +914,13 @@ defmodule Chain.Block do
   end
 
   @doc """
-  True when a wire/export block header carries a miner signature that can be recovered.
-  Used to reject sync payloads before they are stored in SyncSql.
+  True when a wire/export block header carries a non-zero 65-byte compact miner
+  signature with a valid recovery id (`0..3`). Used to reject obviously malformed
+  sync payloads before they are stored in SyncSql.
+
+  Note: this check is structural (does not run `Secp256k1.recover/3`) so partial
+  header fixtures remain accepted; full cryptographic recovery happens via
+  `Chain.Header.recover_miner/1`.
   """
   @spec miner_signature_valid?(t()) :: boolean()
   def miner_signature_valid?(%Block{header: %Header{miner_signature: sig}}) do
@@ -937,7 +942,7 @@ defmodule Chain.Block do
   defp miner_signature_usable?(nil), do: false
   defp miner_signature_usable?(<<>>), do: false
 
-  defp miner_signature_usable?(bin) when is_binary(bin) and byte_size(bin) == 65 do
+  defp miner_signature_usable?(<<recid, _::binary-size(64)>> = bin) when recid in 0..3 do
     :binary.decode_unsigned(bin) != 0
   end
 

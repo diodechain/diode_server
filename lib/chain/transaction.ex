@@ -99,17 +99,28 @@ defmodule Chain.Transaction do
   def validate(tx) do
     with {1, %Chain.Transaction{}} <- {1, tx},
          {2, sig} when is_binary(sig) <- {2, signature(tx)},
-         {2, 65} <- {2, byte_size(sig)},
+         {2, <<recid, _::binary-size(64)>>} when recid in 0..3 <- {2, sig},
          {3, true} <- {3, is_integer(nonce(tx)) and nonce(tx) >= 0},
          {4, true} <- {4, is_integer(value(tx)) and value(tx) >= 0},
          {5, true} <- {5, is_integer(gas_price(tx)) and gas_price(tx) >= 0},
          {6, true} <- {6, is_integer(gas_limit(tx)) and gas_limit(tx) >= 0},
-         {7, true} <- {7, byte_size(payload(tx)) >= 0} do
+         {7, true} <- {7, is_binary(payload(tx))},
+         {8, true} <- {8, valid_to?(tx.to)},
+         {9, true} <- {9, valid_chain_id_type?(tx.chain_id)},
+         {10, {:ok, _}} <- {10, Secp256k1.recover(sig, to_message(tx), :kec)} do
       true
     else
       {nr, error} -> {nr, error}
     end
   end
+
+  defp valid_to?(nil), do: true
+  defp valid_to?(to) when is_binary(to) and byte_size(to) == 20, do: true
+  defp valid_to?(_), do: false
+
+  defp valid_chain_id_type?(nil), do: true
+  defp valid_chain_id_type?(cid) when is_integer(cid) and cid >= 0, do: true
+  defp valid_chain_id_type?(_), do: false
 
   @spec contract_creation?(Chain.Transaction.t()) :: boolean()
   def contract_creation?(%Chain.Transaction{to: to}) do

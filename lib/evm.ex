@@ -352,7 +352,7 @@ defmodule Evm do
   end
 
   def eval_internal(%Evm{gas: gas} = evm) when gas < 0 do
-    {:evmc_out_of_gas, %{evm | gas: 0, msg: :evmc_out_of_gas}}
+    {:evmc_out_of_gas, %{evm | gas: 0, out: "", msg: :evmc_out_of_gas}}
   end
 
   def eval_internal(%Evm{} = evm) do
@@ -374,7 +374,7 @@ defmodule Evm do
     gascost = fun.(:gas, input)
 
     if gascost > evm.gas do
-      {:evmc_out_of_gas, %{evm | gas: 0, msg: :evmc_out_of_gas}}
+      {:evmc_out_of_gas, %{evm | gas: 0, out: "", msg: :evmc_out_of_gas}}
     else
       result = fun.(:run, input)
       result = binary_part(<<0::unsigned-size(256), result::binary>>, byte_size(result), 32)
@@ -460,12 +460,18 @@ defmodule Evm do
       0::unsigned-size(256)
     >>
 
-    true = Port.command(port, init_context)
-    %Evm{} = evm
-    evm = %{evm | port: port}
-    ret = do_eval2(evm)
-    release_port(port)
-    ret
+    try do
+      true = Port.command(port, init_context)
+      %Evm{} = evm
+      evm = %{evm | port: port}
+      ret = do_eval2(evm)
+      release_port(port)
+      ret
+    catch
+      kind, reason ->
+        safe_close_port(port)
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
   end
 
   defp do_eval2(evm = %Evm{task: task}) do
@@ -500,6 +506,14 @@ defmodule Evm do
     Stats.tc(:loop, fn ->
       loop({:cont, evm})
     end)
+  end
+
+  defp safe_close_port(port) do
+    if is_port(port) and Port.info(port) != nil do
+      Port.close(port)
+    end
+  rescue
+    _ -> :ok
   end
 
   defp cache_account(state, port, address) do
@@ -715,11 +729,13 @@ defmodule Evm do
         task
       end
 
+    out = Evm.out(evm2) || ""
+
     message = <<
       Evm.gas(evm2)::unsigned-little-size(64),
       codeid::signed-little-size(64),
-      byte_size(Evm.out(evm2))::unsigned-little-size(64),
-      Evm.out(evm2)::binary,
+      byte_size(out)::unsigned-little-size(64),
+      out::binary,
       Evm.create_address(evm2)::unsigned-size(160)
     >>
 
@@ -759,6 +775,9 @@ defmodule Evm do
     IO.puts("EVM.process_data what?: #{inspect(other)}")
     {:cont, evm}
   end
+
+  @doc false
+  def __process_data__(data, %Evm{} = evm), do: process_data(data, evm)
 
   defp process_updates(rest, state) do
     updates = parse_map(rest, %{})
