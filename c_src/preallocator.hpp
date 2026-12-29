@@ -51,7 +51,12 @@ public:
             if (!block) {
                 throw std::bad_alloc();
             }
-            m_stripes.push_back(block);
+            try {
+                m_stripes.push_back(block);
+            } catch (...) {
+                std::free(block);
+                throw;
+            }
         }
 
         T* item = reinterpret_cast<T*>(&m_stripes.back()[(m_item_count % STRIPE_SIZE) * sizeof(T)]);
