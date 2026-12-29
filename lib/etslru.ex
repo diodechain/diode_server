@@ -6,14 +6,15 @@ defmodule EtsLru do
   Provides Least-Recently-Used Queue with a fixed maximum size
   """
 
-  def new(name, max_size, filter \\ fn _ -> true end, extra_opts \\ []) do
+  def new(name, max_size, filter \\ fn _ -> true end, extra_opts \\ [])
+      when is_integer(max_size) and max_size > 0 do
     name =
       case name do
         nil -> :ets.new(name, [:public] ++ extra_opts)
         _other -> :ets.new(name, [:named_table, :public] ++ extra_opts)
       end
 
-    :ets.insert(name, {:meta, 0, max_size, filter})
+    :ets.insert(name, {:meta, 0, max_size, filter, 0})
     name
   end
 
@@ -24,7 +25,7 @@ defmodule EtsLru do
   def put(lru, key, value) do
     filter_fun = filter(lru)
 
-    if filter_fun.(value) do
+    if not is_nil(value) and filter_fun.(value) do
       key = {:key, key}
 
       case :ets.lookup(lru, key) do
@@ -35,13 +36,22 @@ defmodule EtsLru do
           :ets.update_element(lru, key, [{2, value}])
 
         [] ->
-          if not is_nil(value) do
-            n = :ets.update_counter(lru, :meta, 1)
+          n = :ets.update_counter(lru, :meta, 1)
 
-            :ets.insert(lru, {key, value, n})
+          if :ets.insert_new(lru, {key, value, n}) do
             :ets.insert(lru, {n, key})
+            cur_max = max_size(lru)
+            cur_n = :ets.lookup_element(lru, :meta, 2)
+            evict_up_to(lru, cur_n - cur_max)
 
-            evict_slot(lru, n - max_size(lru))
+            if n <= :ets.lookup_element(lru, :meta, 5) do
+              evict_slot(lru, n)
+            end
+          else
+            :ets.update_element(lru, key, [{2, value}])
+            cur_max = max_size(lru)
+            cur_n = :ets.lookup_element(lru, :meta, 2)
+            evict_up_to(lru, cur_n - cur_max)
           end
       end
     end
@@ -115,32 +125,39 @@ defmodule EtsLru do
     :ets.lookup_element(lru, :meta, 3)
   end
 
-  def set_max_size(lru, max_size) do
-    [{:meta, n, old_max, _filter}] = :ets.lookup(lru, :meta)
+  def set_max_size(lru, max_size) when is_integer(max_size) and max_size > 0 do
+    # Write new max_size before reading n so any put/3 with n_put > n observes max_size.
     :ets.update_element(lru, :meta, [{3, max_size}])
-
-    if max_size < old_max do
-      first = max(1, n - old_max + 1)
-      last = n - max_size
-
-      if last >= first do
-        for del <- first..last, do: evict_slot(lru, del)
-      end
-    end
-
+    n = :ets.lookup_element(lru, :meta, 2)
+    evict_up_to(lru, n - max_size)
     true
   end
 
   def flush(lru) do
-    filter = filter(lru)
-    max_size = max_size(lru)
-    :ets.delete_all_objects(lru)
-    :ets.insert(lru, {:meta, 0, max_size, filter})
+    # Delete 2-tuple slot rows and 3-tuple key rows while keeping the 5-tuple :meta row intact.
+    :ets.select_delete(lru, [
+      {{:"$1", :_, :_}, [], [true]},
+      {{:"$1", :_}, [], [true]}
+    ])
+
+    :ets.update_element(lru, :meta, [{2, 0}, {5, 0}])
+    true
   end
 
   #
   # Private functions below
   #
+
+  defp evict_up_to(lru, target) when target > 0 do
+    evicted = :ets.lookup_element(lru, :meta, 5)
+
+    if target > evicted do
+      for del <- (evicted + 1)..target, do: evict_slot(lru, del)
+      :ets.update_element(lru, :meta, [{5, target}])
+    end
+  end
+
+  defp evict_up_to(_lru, _target), do: :ok
 
   defp evict_slot(lru, del) when del > 0 do
     with [{^del, key}] <- :ets.lookup(lru, del) do

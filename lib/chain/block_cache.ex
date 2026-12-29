@@ -31,7 +31,10 @@ defmodule Chain.BlockCache do
   @default_max_size 10_000
 
   def max_size() do
-    Diode.get_env_int("BLOCK_CACHE_SIZE", @default_max_size)
+    case Diode.get_env_int("BLOCK_CACHE_SIZE", @default_max_size) do
+      n when is_integer(n) and n > 0 -> n
+      _ -> @default_max_size
+    end
   end
 
   def init(ets_extra) do
@@ -46,7 +49,7 @@ defmodule Chain.BlockCache do
 
     :timer.send_interval(1000, :flush)
 
-    EtsLru.new(__MODULE__, max_size(), fn _ -> true end, [:compressed] ++ ets_extra)
+    EtsLru.new(__MODULE__, max_size(), fn _ -> true end, Enum.uniq([:compressed] ++ ets_extra))
     {:ok, %Server{}}
   end
 

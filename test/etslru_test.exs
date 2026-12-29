@@ -122,4 +122,65 @@ defmodule EtsLruTest do
     EtsLru.put(lru, "k", "v")
     assert EtsLru.get(lru, "k") == "v"
   end
+
+  test "put nil on existing key is a no-op and rejects non-positive max_size" do
+    lru = EtsLru.new(nil, 3)
+    EtsLru.put(lru, "k", "v")
+    assert EtsLru.put(lru, "k", nil) == nil
+    assert EtsLru.get(lru, "k") == "v"
+    assert EtsLru.size(lru) == 1
+
+    assert_raise FunctionClauseError, fn -> EtsLru.new(nil, 0) end
+    assert_raise FunctionClauseError, fn -> EtsLru.new(nil, -1) end
+    assert_raise FunctionClauseError, fn -> EtsLru.set_max_size(lru, 0) end
+    assert_raise FunctionClauseError, fn -> EtsLru.set_max_size(lru, -5) end
+  end
+
+  test "flush preserves :meta and concurrent put/set_max_size stay bounded" do
+    lru = EtsLru.new(nil, 20)
+    for i <- 1..20, do: EtsLru.put(lru, "init#{i}", i)
+
+    tasks =
+      for t <- 1..16 do
+        Task.async(fn ->
+          for i <- 1..300 do
+            EtsLru.put(lru, "k#{rem(i, 40)}_#{t}", i)
+            if rem(i, 75) == 0, do: EtsLru.set_max_size(lru, 5 + rem(t + i, 6))
+          end
+        end)
+      end
+
+    Enum.each(tasks, &Task.await(&1, :infinity))
+    final_max = EtsLru.max_size(lru)
+    assert EtsLru.size(lru) <= final_max
+    assert :ets.info(lru, :size) <= 2 * final_max + 1
+
+    # Flush keeps :meta intact and resets size cleanly.
+    EtsLru.flush(lru)
+    assert EtsLru.size(lru) == 0
+    assert EtsLru.max_size(lru) == final_max
+    assert :ets.info(lru, :size) == 1
+  end
+
+  test "concurrent flush with puts does not crash on missing :meta" do
+    lru = EtsLru.new(nil, 10)
+
+    tasks =
+      [
+        Task.async(fn ->
+          for _ <- 1..200, do: EtsLru.flush(lru)
+        end)
+      ] ++
+        for t <- 1..8 do
+          Task.async(fn ->
+            for i <- 1..200 do
+              EtsLru.put(lru, "f#{t}_#{i}", i)
+              _ = EtsLru.max_size(lru)
+            end
+          end)
+        end
+
+    Enum.each(tasks, &Task.await(&1, :infinity))
+    assert is_integer(EtsLru.max_size(lru))
+  end
 end
