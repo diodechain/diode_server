@@ -87,13 +87,6 @@ defmodule Object.Server do
     elem(serv, len - 1)
   end
 
-  def uri(serv) do
-    host = host(serv)
-    port = peer_port(serv)
-    key = Base16.encode(key(serv))
-    "diode://#{key}@#{host}:#{port}"
-  end
-
   defp message(serv) do
     Tuple.to_list(serv)
     |> Enum.slice(1, tuple_size(serv) - 2)

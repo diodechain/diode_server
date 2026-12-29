@@ -336,6 +336,65 @@ defmodule ChainStateUncompactTest do
                  <<0::unsigned-size(256)>>
       end
     end
+
+    test "malformed MapMerkleTree with non-map items raises ArgumentError" do
+      bad_compact = %{
+        addr(1) => %{
+          nonce: 0,
+          balance: 0,
+          storage_root: {MapMerkleTree, [], :not_a_map},
+          code: nil
+        }
+      }
+
+      assert_raise ArgumentError, fn ->
+        CAccountMap.uncompact_state(bad_compact)
+      end
+    end
+
+    test "invalid storage_put_map entry on lazy compact account fails without materializing" do
+      compact = %{addr(1) => compact_via_state(sample_account(1))}
+      {accounts, _} = CAccountMap.uncompact_state(compact)
+      fork = CAccountMap.clone(accounts)
+
+      {_l0, _o0, shared_before, _r0} = CMerkleTree.nif_stats()
+
+      assert_raise ArgumentError, fn ->
+        CAccountMap.storage_put_map(fork, [{addr(1), [{:bad}]}])
+      end
+
+      {_l1, _o1, shared_after, _r1} = CMerkleTree.nif_stats()
+      # <= accounts for asynchronous NIF resource destructors from earlier tests.
+      assert shared_after <= shared_before
+    end
+
+    test "legacy raw slot list with duplicate keys compacts via fallback using last value" do
+      id = addr(1)
+      k = slot(1)
+      v1 = val(1)
+      v2 = val(2)
+
+      compact = %{
+        id => %Account{
+          nonce: 3,
+          balance: 500,
+          storage_root: [{k, v1}, {k, v2}],
+          code: nil
+        }
+      }
+
+      {accounts, _} = CAccountMap.uncompact_state(compact)
+      recompacted = CAccountMap.compact(accounts)
+      acc = Map.fetch!(recompacted, id)
+      assert acc.storage_root == {MapMerkleTree, [], %{k => v2}}
+
+      expected_root =
+        CAccountMap.new()
+        |> CAccountMap.put(id, 3, 500, [{k, v2}], nil)
+        |> CAccountMap.storage_root_hash(id)
+
+      assert acc.root_hash == expected_root
+    end
   end
 
   describe "uncompact performance" do

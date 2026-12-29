@@ -33,7 +33,6 @@ defmodule Diode.Mixfile do
     ]
   end
 
-  defp elixirc_paths(:test), do: ["lib", "test/helpers"]
   defp elixirc_paths(_), do: ["lib"]
 
   def application do
@@ -106,7 +105,6 @@ defmodule Diode.Mixfile do
       {:ezstd, "~> 1.2"},
       {:benchee, "~> 1.0", only: :benchmark},
       {:debouncer, "~> 1.0"},
-      {:eblake2, "~> 1.0"},
       {:elixir_make, "~> 0.4", runtime: false},
       {:ex_doc, "~> 0.28", only: :dev, runtime: false},
       {:keccakf1600, github: "diodechain/erlang-keccakf1600"},

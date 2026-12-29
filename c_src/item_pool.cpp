@@ -23,8 +23,7 @@ void ItemPool::ensure_slot(ItemId id) {
     }
 }
 
-Item *ItemPool::get(ItemId id) {
-    std::lock_guard<std::recursive_mutex> lock(mtx);
+Item *ItemPool::get_nolock(ItemId id) {
     if (id == kItemNull) {
         return nullptr;
     }
@@ -32,13 +31,22 @@ Item *ItemPool::get(ItemId id) {
     return nodes[id].get();
 }
 
-const Item *ItemPool::get(ItemId id) const {
-    std::lock_guard<std::recursive_mutex> lock(mtx);
+const Item *ItemPool::get_nolock(ItemId id) const {
     if (id == kItemNull) {
         return nullptr;
     }
     assert(id < nodes.size() && nodes[id]);
     return nodes[id].get();
+}
+
+Item *ItemPool::get(ItemId id) {
+    std::lock_guard<std::recursive_mutex> lock(mtx);
+    return get_nolock(id);
+}
+
+const Item *ItemPool::get(ItemId id) const {
+    std::lock_guard<std::recursive_mutex> lock(mtx);
+    return get_nolock(id);
 }
 
 void ItemPool::incr_ref_nolock(ItemId id) {
@@ -53,8 +61,7 @@ void ItemPool::incr_ref(ItemId id) {
     incr_ref_nolock(id);
 }
 
-void ItemPool::decr_ref(ItemId id) {
-    std::lock_guard<std::recursive_mutex> lock(mtx);
+void ItemPool::decr_ref_nolock(ItemId id) {
     if (id == kItemNull) {
         return;
     }
@@ -66,10 +73,15 @@ void ItemPool::decr_ref(ItemId id) {
     Item *it = nodes[id].get();
     ItemId L = it->left_id;
     ItemId R = it->right_id;
-    decr_ref(L);
-    decr_ref(R);
+    decr_ref_nolock(L);
+    decr_ref_nolock(R);
     nodes[id].reset();
     free_list.push_back(id);
+}
+
+void ItemPool::decr_ref(ItemId id) {
+    std::lock_guard<std::recursive_mutex> lock(mtx);
+    decr_ref_nolock(id);
 }
 
 ItemId ItemPool::alloc_leaf_nolock(Tree &tree, bool with_bucket) {
@@ -100,8 +112,7 @@ ItemId ItemPool::create_root(Tree &tree) {
     return id;
 }
 
-bool ItemPool::is_unique(ItemId id) const {
-    std::lock_guard<std::recursive_mutex> lock(mtx);
+bool ItemPool::is_unique_nolock(ItemId id) const {
     if (id == kItemNull) {
         return true;
     }
@@ -109,8 +120,12 @@ bool ItemPool::is_unique(ItemId id) const {
     return refcnt[id] <= 1;
 }
 
-ItemId ItemPool::clone_for_fork(ItemId id, Tree &tree) {
+bool ItemPool::is_unique(ItemId id) const {
     std::lock_guard<std::recursive_mutex> lock(mtx);
+    return is_unique_nolock(id);
+}
+
+ItemId ItemPool::clone_for_fork_nolock(ItemId id, Tree &tree) {
     const Item *src = nodes[id].get();
     assert(src);
     // Avoid allocating/deleting a dummy pair_list_t for internal nodes, and do not
@@ -131,26 +146,39 @@ ItemId ItemPool::clone_for_fork(ItemId id, Tree &tree) {
     return nid;
 }
 
-void ItemPool::set_left(ItemId parent, ItemId child) {
+ItemId ItemPool::clone_for_fork(ItemId id, Tree &tree) {
     std::lock_guard<std::recursive_mutex> lock(mtx);
+    return clone_for_fork_nolock(id, tree);
+}
+
+void ItemPool::set_left_nolock(ItemId parent, ItemId child) {
     Item *p = nodes[parent].get();
     if (p->left_id == child) {
         return;
     }
-    decr_ref(p->left_id);
+    decr_ref_nolock(p->left_id);
     p->left_id = child;
+    incr_ref_nolock(child);
+}
+
+void ItemPool::set_left(ItemId parent, ItemId child) {
+    std::lock_guard<std::recursive_mutex> lock(mtx);
+    set_left_nolock(parent, child);
+}
+
+void ItemPool::set_right_nolock(ItemId parent, ItemId child) {
+    Item *p = nodes[parent].get();
+    if (p->right_id == child) {
+        return;
+    }
+    decr_ref_nolock(p->right_id);
+    p->right_id = child;
     incr_ref_nolock(child);
 }
 
 void ItemPool::set_right(ItemId parent, ItemId child) {
     std::lock_guard<std::recursive_mutex> lock(mtx);
-    Item *p = nodes[parent].get();
-    if (p->right_id == child) {
-        return;
-    }
-    decr_ref(p->right_id);
-    p->right_id = child;
-    incr_ref_nolock(child);
+    set_right_nolock(parent, child);
 }
 
 size_t ItemPool::live_nodes() const {

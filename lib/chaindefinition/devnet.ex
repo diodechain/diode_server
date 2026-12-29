@@ -13,7 +13,8 @@ defmodule ChainDefinition.Devnet do
       min_diversity: 0,
       min_transaction_fee: true,
       allow_contract_override: false,
-      double_spend_delegatecall: false
+      double_spend_delegatecall: false,
+      stake_finality_blocks: 3
     }
   end
 

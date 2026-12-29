@@ -6,6 +6,8 @@ defmodule Network.EdgeV2 do
 
   # Chain.with_peak + Transaction.apply: Dialyzer no_return noise on inner closures.
   @dialyzer {:nowarn_function, handle_async_msg: 1}
+  @max_blockquick_window 1_000
+  @max_account_values 256
 
   def handle_rpc(msg) do
     case msg do
@@ -42,22 +44,37 @@ defmodule Network.EdgeV2 do
              is_binary(window_size) ->
         window_size = to_num(window_size)
         last_block = to_num(last_block)
-        # this will throw if the block does not exist
-        block_header(last_block)
 
-        get_blockquick_seq(last_block, window_size)
-        |> Enum.map(fn num ->
-          header = block_header(num)
-          miner = Chain.Header.recover_miner(header) |> Wallet.pubkey!()
-          {header, miner}
-        end)
-        |> response()
+        if window_size < 1 or window_size > @max_blockquick_window do
+          error(400, "invalid window_size")
+        else
+          # this will throw if the block does not exist
+          block_header(last_block)
+
+          get_blockquick_seq(last_block, window_size)
+          |> Enum.map(fn num ->
+            header = block_header(num)
+            miner = Chain.Header.recover_miner(header) |> Wallet.pubkey!()
+            {header, miner}
+          end)
+          |> response()
+        end
 
       ["getblockquick2", last_block, window_size]
       when is_binary(last_block) and
              is_binary(window_size) ->
-        get_blockquick_seq(to_num(last_block), to_num(window_size))
-        |> response()
+        window_size = to_num(window_size)
+        last_block = to_num(last_block)
+
+        if window_size < 1 or window_size > @max_blockquick_window do
+          error(400, "invalid window_size")
+        else
+          # Ensure requested block exists before recursing in get_blockquick_window
+          block_header(last_block)
+
+          get_blockquick_seq(last_block, window_size)
+          |> response()
+        end
 
       ["getstateroots", index] ->
         BlockProcess.with_block(to_num(index), fn block ->
@@ -123,19 +140,23 @@ defmodule Network.EdgeV2 do
         end)
 
       ["getaccountvalues", index, id | keys] ->
-        BlockProcess.with_block(to_num(index), fn block ->
-          case Chain.Block.state(block) |> Chain.State.account(id) do
-            nil ->
-              error("account does not exist")
+        if length(keys) > @max_account_values do
+          error(400, "too many keys")
+        else
+          BlockProcess.with_block(to_num(index), fn block ->
+            case Chain.Block.state(block) |> Chain.State.account(id) do
+              nil ->
+                error("account does not exist")
 
-            %Chain.Account{} ->
-              response(
-                Enum.map(keys, fn key ->
-                  Chain.Block.account_storage_get_proofs(block, id, key)
-                end)
-              )
-          end
-        end)
+              %Chain.Account{} ->
+                response(
+                  Enum.map(keys, fn key ->
+                    Chain.Block.account_storage_get_proofs(block, id, key)
+                  end)
+                )
+            end
+          end)
+        end
 
       ["sendtransaction", tx] ->
         # Testing transaction
@@ -150,23 +171,41 @@ defmodule Network.EdgeV2 do
               state = Chain.Block.state(peak) |> Chain.State.clone()
 
               case Chain.Transaction.apply(tx, peak, state) do
-                {:ok, _state, %{msg: :ok}} -> nil
-                {:ok, _state, rcpt} -> "Transaction exception: #{rcpt.msg}"
-                {:error, :nonce_too_high} -> nil
-                {:error, reason} -> "Transaction failed: #{inspect(reason)}"
+                {:ok, _state, %{msg: :ok}} ->
+                  nil
+
+                {:ok, _state, rcpt} ->
+                  "Transaction exception: #{rcpt.msg}"
+
+                {:error, :nonce_too_high} ->
+                  if Chain.Pool.within_nonce_gap?(tx, Chain.Block.state(peak)) do
+                    nil
+                  else
+                    "Transaction failed: nonce gap too large"
+                  end
+
+                {:error, reason} ->
+                  "Transaction failed: #{inspect(reason)}"
               end
             end)
           end
 
-        # Adding transacton, even when :nonce_too_high
+        # Adding transaction, allowing bounded :nonce_too_high gaps
         if err == nil do
-          Chain.Pool.add_transaction(tx, true)
+          case Chain.Pool.add_transaction(tx, true) do
+            {:error, :pool_full} ->
+              error(503, "Transaction pool is full")
 
-          if Diode.dev_mode?() do
-            Chain.Worker.work()
+            {:error, :sender_pool_full} ->
+              error(429, "Sender transaction pool limit reached")
+
+            _tx ->
+              if Diode.dev_mode?() do
+                Chain.Worker.work()
+              end
+
+              response("ok")
           end
-
-          response("ok")
         else
           error(400, err)
         end
@@ -215,21 +254,30 @@ defmodule Network.EdgeV2 do
     |> truncate()
   end
 
+  def get_blockquick_window(last_block, window_size)
+      when last_block < 0 or window_size <= 0 do
+    []
+  end
+
   def get_blockquick_window(last_block, window_size) do
-    hash = Chain.blockhash(last_block)
+    case Chain.blockhash(last_block) do
+      nil ->
+        []
 
-    window =
-      Chain.Block.blockquick_window(hash)
-      |> Enum.reverse()
-      |> Enum.take(window_size)
+      hash ->
+        window =
+          Chain.Block.blockquick_window(hash)
+          |> Enum.reverse()
+          |> Enum.take(window_size)
 
-    len = length(window)
+        len = length(window)
 
-    if len < window_size do
-      next_block = last_block - len
-      window ++ get_blockquick_window(next_block, window_size - len)
-    else
-      window
+        if len > 0 and len < window_size do
+          next_block = last_block - len
+          window ++ get_blockquick_window(next_block, window_size - len)
+        else
+          window
+        end
     end
   end
 
@@ -351,17 +399,12 @@ defmodule Network.EdgeV2 do
   @spec check_block(integer()) :: no_return()
   defp check_block(n) do
     if is_integer(n) and n < Chain.peak() do
-      # we had some cases of missing blocks
-      # this means the async blockwriter did somehow? skip
-      # putting this block on disk. If this happens (which is a bug)
-      # the only course for recovery is to restart the node, which
-      # triggers an integrity check
-      Logger.error("missing block #{n}")
-      System.halt(1)
+      Logger.error("EdgeV2: missing block #{n} below peak #{Chain.peak()}")
     else
       Logger.info("block #{inspect(n)} not found")
-      throw(:notfound)
     end
+
+    throw(:notfound)
   end
 
   defp to_num(bin) do
