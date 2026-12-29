@@ -12,13 +12,34 @@ defmodule KademliaTest do
   @network_size 5
   setup_all do
     reset()
-    :io.format("Kademlia starting clones~n")
-    start_clones(@network_size)
 
     on_exit(fn ->
       kill_clones()
       File.rm_rf!(clone_dir())
     end)
+
+    :io.format("Kademlia starting clones~n")
+    start_clones(@network_size)
+    Enum.each(1..@network_size, &wait_for_peer_port/1)
+  end
+
+  defp wait_for_peer_port(num) do
+    port = peer_port(num)
+
+    wait_for(
+      fn ->
+        case :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false], 200) do
+          {:ok, sock} ->
+            :gen_tcp.close(sock)
+            true
+
+          {:error, _} ->
+            false
+        end
+      end,
+      "clone #{num} peer port #{port}",
+      30
+    )
   end
 
   defp new_value(label, block_number \\ Chain.peak()) do
@@ -144,6 +165,7 @@ defmodule KademliaTest do
       new_clone = count_clones() + 1
       add_clone(new_clone)
       wait_clones(new_clone, 60)
+      wait_for_peer_port(new_clone)
       connect_clones(1..new_clone)
     end
 

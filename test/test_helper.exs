@@ -17,7 +17,7 @@ defmodule TestHelper do
   @max_ports 10
 
   defp cookie() do
-    System.get_env("CLONE_COOKIE") || "EXTMP_#{:os.getpid()}"
+    System.get_env("CLONE_COOKIE") || "EXTMP_#{:os.getpid()}_"
   end
 
   defp clone_base_port() do
