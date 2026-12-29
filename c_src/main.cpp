@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <iostream>
 #include <map>
+#include <thread>
 
 int test0() {
     bits_t bits;
@@ -403,9 +404,302 @@ int test_diff_visit_exact() {
     return 0;
 }
 
+extern void to_erl(bin_t &binary, bin_t &value);
+
+int test_security_hardening() {
+    // 1. Forked tree collapse must not corrupt parent sharing ItemPool
+    Tree a;
+    std::vector<bin_t> keys;
+    for (int i = 0; i < 17; i++) {
+        bin_t k(32, 0);
+        k[31] = static_cast<uint8_t>(i);
+        uint256_t v;
+        v.value[31] = static_cast<uint8_t>(i + 1);
+        a.insert_item(k, v);
+        keys.push_back(k);
+    }
+    uint256_t a_hash_before = a.root_hash();
+
+    Tree b(a);
+    b.delete_item(keys[0]);
+    uint256_t b_hash = b.root_hash();
+    uint256_t a_hash_after = a.root_hash();
+
+    if (a_hash_before != a_hash_after || a.size() != 17 || b.size() != 16) {
+        std::cout << "security: forked collapse corrupted parent tree!" << std::endl;
+        return 1;
+    }
+
+    Tree fresh;
+    for (int i = 1; i < 17; i++) {
+        uint256_t v;
+        v.value[31] = static_cast<uint8_t>(i + 1);
+        fresh.insert_item(keys[i], v);
+    }
+    if (b_hash != fresh.root_hash()) {
+        std::cout << "security: forked collapsed root mismatch!" << std::endl;
+        return 1;
+    }
+
+    // 2. bits_t supports 256 bits and rejects bit 257 cleanly
+    bits_t bits;
+    for (int i = 0; i < 256; i++) {
+        bits.push_back((i % 2) == 1);
+    }
+    bool threw = false;
+    try {
+        bits.push_back(true);
+    } catch (const std::length_error &) {
+        threw = true;
+    }
+    if (!threw) {
+        std::cout << "security: bits_t did not reject bit 257!" << std::endl;
+        return 1;
+    }
+
+    // 3. Long key (>255 bytes) ETF encoding must not truncate length byte
+    bin_t out;
+    bin_t long_key(300, 0xAB);
+    to_erl(out, long_key);
+    if (out.size() != 5 + 300 || out[0] != 109 ||
+        out[1] != 0 || out[2] != 0 || out[3] != 1 || out[4] != 44) {
+        std::cout << "security: to_erl truncated >255-byte key length!" << std::endl;
+        return 1;
+    }
+
+    // 4. Forked dirty root_hash consistency across sibling forks (concurrent)
+    Tree parent;
+    for (int i = 0; i < 32; i++) {
+        bin_t k(32, 0);
+        k[30] = static_cast<uint8_t>(i);
+        uint256_t v;
+        v.value[31] = static_cast<uint8_t>(i + 1);
+        parent.insert_item(k, v);
+    }
+    Tree c1(parent);
+    Tree c2(parent);
+    uint256_t h1, h2;
+    std::thread t1([&]() { h1 = c1.root_hash(); });
+    std::thread t2([&]() { h2 = c2.root_hash(); });
+    t1.join();
+    t2.join();
+    if (h1 != h2 || parent.root_hash() != h1) {
+        std::cout << "security: concurrent dirty fork root_hash mismatch!" << std::endl;
+        return 1;
+    }
+
+    // 5. F1 regression: parent destroyed before child collapses internal node (no dangling m_tree UAF)
+    Tree *heap_parent = new Tree();
+    for (int i = 0; i < 17; i++) {
+        uint256_t v;
+        v.value[31] = static_cast<uint8_t>(i + 1);
+        heap_parent->insert_item(keys[i], v);
+    }
+    Tree orphan(*heap_parent);
+    delete heap_parent;
+    orphan.delete_item(keys[0]);
+    uint256_t orphan_hash = orphan.root_hash();
+    if (orphan_hash != fresh.root_hash() || orphan.size() != 16) {
+        std::cout << "security: orphan collapse after parent destroy mismatch!" << std::endl;
+        return 1;
+    }
+
+    // 6. Dirty shared internal node collapsed directly by root_hash() without delete_item on child
+    Tree dirty_parent;
+    for (int i = 0; i < 17; i++) {
+        uint256_t v;
+        v.value[31] = static_cast<uint8_t>(i + 1);
+        dirty_parent.insert_item(keys[i], v);
+    }
+    dirty_parent.delete_item(keys[0]);
+    Tree dirty_child(dirty_parent);
+    uint256_t dc_hash = dirty_child.root_hash();
+    uint256_t dp_hash = dirty_parent.root_hash();
+    if (dc_hash != dp_hash || dc_hash != fresh.root_hash() || dirty_parent.size() != 16 || dirty_child.size() != 16) {
+        std::cout << "security: dirty shared collapse mismatch!" << std::endl;
+        return 1;
+    }
+
+    // 7. bits_t bounds checks (byte(32), bit(-1), bit(256)) and uint256_t::bit(256)
+    auto expect_oor = [](auto fn, const char *label) -> bool {
+        try {
+            fn();
+        } catch (const std::out_of_range &) {
+            return true;
+        }
+        std::cout << "security: expected out_of_range for " << label << std::endl;
+        return false;
+    };
+    if (!expect_oor([&]() { (void)bits.byte(32); }, "bits_t::byte(32)")) return 1;
+    if (!expect_oor([&]() { (void)bits.bit(-1); }, "bits_t::bit(-1)")) return 1;
+    if (!expect_oor([&]() { (void)bits.bit(256); }, "bits_t::bit(256)")) return 1;
+    uint256_t u;
+    if (!expect_oor([&]() { (void)u.bit(256); }, "uint256_t::bit(256)")) return 1;
+
+    // 8. pair_list_t overflow guards (push_back, push_back_no_delete, insert)
+    Tree pl_tree;
+    pair_list_t pl(pl_tree);
+    pair_t dummy_pair;
+    for (int i = 0; i < LEAF_SIZE + 1; i++) {
+        pl.push_back(dummy_pair);
+    }
+    auto expect_len_err = [](auto fn, const char *label) -> bool {
+        try {
+            fn();
+        } catch (const std::length_error &) {
+            return true;
+        }
+        std::cout << "security: expected length_error for " << label << std::endl;
+        return false;
+    };
+    if (!expect_len_err([&]() { pl.push_back(dummy_pair); }, "pair_list_t::push_back")) return 1;
+    if (!expect_len_err([&]() { pl.push_back_no_delete(&dummy_pair); }, "pair_list_t::push_back_no_delete")) return 1;
+    if (!expect_len_err([&]() { pl.insert(0, dummy_pair); }, "pair_list_t::insert")) return 1;
+
+    // 9. split_node exception cleanup: forcing depth 256 overflow must not leak L/R nodes or double-free
+    Tree split_tree;
+    Item *root_item = split_tree.pool->get(split_tree.root_id);
+    for (int i = 0; i < 256; i++) {
+        root_item->prefix.push_back(false);
+    }
+    for (int i = 0; i < LEAF_SIZE + 1; i++) {
+        bin_t k(32, 0);
+        k[31] = static_cast<uint8_t>(i);
+        uint256_t v;
+        v.value[31] = static_cast<uint8_t>(i + 1);
+        pair_t p(k, v);
+        root_item->leaf_bucket->push_back(p);
+    }
+    size_t live_before = split_tree.pool->live_nodes();
+    bool split_threw = false;
+    try {
+        split_tree.split_node(split_tree.root_id);
+    } catch (const std::length_error &) {
+        split_threw = true;
+    }
+    size_t live_after = split_tree.pool->live_nodes();
+    if (!split_threw || live_after != live_before) {
+        std::cout << "security: split_node cleanup failed (threw=" << split_threw
+                  << " live_before=" << live_before << " live_after=" << live_after << ")" << std::endl;
+        return 1;
+    }
+
+    // 10. F8 regression: insert_item throwing in split_node must roll back the 17th item
+    // and never leak unlinked clones on unique OR forked trees.
+    Tree rollback_tree;
+    Item *rb_root = rollback_tree.pool->get(rollback_tree.root_id);
+    for (int i = 0; i < 256; i++) {
+        rb_root->prefix.push_back(false);
+    }
+    for (int i = 0; i < LEAF_SIZE; i++) {
+        bin_t k(32, 0);
+        k[31] = static_cast<uint8_t>(i);
+        uint256_t v;
+        v.value[31] = static_cast<uint8_t>(i + 1);
+        pair_t p(k, v);
+        rb_root->leaf_bucket->push_back(p);
+    }
+    uint256_t rb_hash_before = rollback_tree.root_hash();
+    size_t rb_live_before = rollback_tree.pool->live_nodes();
+
+    bin_t extra_key(32, 0);
+    extra_key[31] = static_cast<uint8_t>(LEAF_SIZE);
+    uint256_t extra_val;
+    extra_val.value[31] = 99;
+
+    // 10a. Unique tree rollback
+    bool rb_threw = false;
+    try {
+        rollback_tree.insert_item(extra_key, extra_val);
+    } catch (const std::length_error &) {
+        rb_threw = true;
+    }
+    if (!rb_threw || rollback_tree.size() != LEAF_SIZE ||
+        rollback_tree.root_hash() != rb_hash_before ||
+        rollback_tree.pool->live_nodes() != rb_live_before) {
+        std::cout << "security: unique insert_item rollback failed!" << std::endl;
+        return 1;
+    }
+
+    // 10b. Forked tree clone cleanup
+    Tree rollback_fork(rollback_tree);
+    bool fork_threw = false;
+    try {
+        rollback_fork.insert_item(extra_key, extra_val);
+    } catch (const std::length_error &) {
+        fork_threw = true;
+    }
+    if (!fork_threw || rollback_fork.size() != LEAF_SIZE ||
+        rollback_tree.size() != LEAF_SIZE ||
+        rollback_fork.pool->live_nodes() != rb_live_before) {
+        std::cout << "security: forked insert_item clone cleanup failed!" << std::endl;
+        return 1;
+    }
+
+    // 10c. update_merkle_hash_count clone cleanup when split_node throws on dirty shared leaf
+    Item *dp_root = rollback_tree.pool->get(rollback_tree.root_id);
+    pair_t extra_pair(extra_key, extra_val);
+    dp_root->leaf_bucket->push_back(extra_pair);
+    dp_root->dirty = true;
+    bool umh_threw = false;
+    try {
+        rollback_fork.root_hash();
+    } catch (const std::length_error &) {
+        umh_threw = true;
+    }
+    if (!umh_threw || rollback_tree.pool->live_nodes() != rb_live_before) {
+        std::cout << "security: update_merkle_hash_count clone cleanup failed!" << std::endl;
+        return 1;
+    }
+
+    std::cout << "security_hardening ok" << std::endl;
+    return 0;
+}
+
+int test_preallocator_stripes() {
+    Tree tree;
+    struct Dummy {
+        size_t value;
+        explicit Dummy(Tree &) : value(42) {}
+    };
+    PreAllocator<Dummy> alloc(tree);
+    constexpr size_t total = MERKLE_STRIPE_SIZE * 4 + 3;
+    std::vector<Dummy *> items;
+    items.reserve(total);
+    for (size_t i = 0; i < total; i++) {
+        Dummy *d = alloc.new_item();
+        d->value = i + 1;
+        items.push_back(d);
+    }
+    // Destroy the back half and verify LIFO reuse from m_backbuffer.
+    size_t half = total / 2;
+    std::vector<Dummy *> freed;
+    for (size_t i = half; i < total; i++) {
+        freed.push_back(items[i]);
+        alloc.destroy_item(items[i]);
+    }
+    for (size_t i = freed.size(); i > 0; i--) {
+        Dummy *reused = alloc.new_item();
+        if (reused != freed[i - 1]) {
+            std::cout << "test_preallocator_stripes: expected LIFO reuse" << std::endl;
+            return 1;
+        }
+    }
+    // Allocate extra items to force additional stripe growth after reuse.
+    for (size_t i = 0; i < MERKLE_STRIPE_SIZE * 2; i++) {
+        Dummy *d = alloc.new_item();
+        d->value = 1000 + i;
+    }
+    std::cout << "preallocator_stripes ok" << std::endl;
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
     if (argc > 1 && argv[1] == std::string("diffstress")) {
         return test_diff_visit_exact() || test_difference_stress();
+    }
+    if (argc > 1 && argv[1] == std::string("security")) {
+        return test_security_hardening();
     }
 
     if (argc > 1 && argv[1] == std::string("bench")) {
@@ -430,7 +724,9 @@ int main(int argc, char *argv[]) {
     if (test2(1000000, "0x3f7fc2e10181d3936167cf16dbb8efd40f9d8703402c630a95eb1182bd0dcc70")) return 1;
     if (test4(1024)) return 1;
     if (test_diff_visit_exact()) return 1;
+    if (test_preallocator_stripes()) return 1;
     if (test_difference_stress()) return 1;
+    if (test_security_hardening()) return 1;
     return 0;
 }
 

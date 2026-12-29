@@ -12,37 +12,56 @@ defmodule Network.Rpc do
     {:nowarn_function, execute_std: 3}
   ]
 
+  @max_batch_size 100
+
   def handle_jsonrpc(rpcs, opts \\ [])
 
   def handle_jsonrpc(%{"_json" => rpcs}, opts) when is_list(rpcs) do
-    handle_jsonrpc(rpcs, opts)
+    if opts[:in_batch] do
+      {400,
+       %{
+         "jsonrpc" => "2.0",
+         "id" => nil,
+         "error" => %{"message" => "Nested batch requests are not allowed", "code" => -32600}
+       }}
+    else
+      handle_jsonrpc(rpcs, Keyword.put(opts, :in_batch, false))
+    end
+  end
+
+  def handle_jsonrpc([], _opts) do
+    {400, %{"jsonrpc" => "2.0", "id" => nil, "error" => %{"message" => "Empty batch request"}}}
   end
 
   def handle_jsonrpc(rpcs, opts) when is_list(rpcs) do
-    [head | rest] = Enum.chunk_every(rpcs, 100)
+    cond do
+      opts[:in_batch] ->
+        {400,
+         %{
+           "jsonrpc" => "2.0",
+           "id" => nil,
+           "error" => %{"message" => "Nested batch requests are not allowed", "code" => -32600}
+         }}
 
-    tasks =
-      Enum.map(rest, fn rpcs ->
-        Task.async(fn ->
+      length(rpcs) > @max_batch_size ->
+        {400,
+         %{
+           "jsonrpc" => "2.0",
+           "id" => nil,
+           "error" => %{"message" => "Batch request exceeds max size (#{@max_batch_size})"}
+         }}
+
+      true ->
+        item_opts = Keyword.put(opts, :in_batch, true)
+
+        body =
           Enum.map(rpcs, fn rpc ->
-            {_status, body} = handle_jsonrpc(rpc, opts)
+            {_status, body} = handle_jsonrpc(rpc, item_opts)
             body
           end)
-        end)
-      end)
 
-    head_body =
-      Enum.map(head, fn rpc ->
-        {_status, body} = handle_jsonrpc(rpc, opts)
-        body
-      end)
-
-    rest_body =
-      Enum.flat_map(tasks, fn taskref ->
-        Task.await(taskref, :infinity)
-      end)
-
-    {200, head_body ++ rest_body}
+        {200, body}
+    end
   end
 
   def handle_jsonrpc(body_params, opts) when is_map(body_params) do
@@ -166,18 +185,39 @@ defmodule Network.Rpc do
               apply_transaction(tx, peak)
             end)
 
-          # Adding transacton, even when :nonce_too_high
-          if err == nil or err["code"] == -32001 do
-            Chain.Pool.add_transaction(tx, true)
+          allow_high_nonce =
+            err["code"] == -32001 and
+              Chain.with_peak_state(fn state -> Chain.Pool.within_nonce_gap?(tx, state) end)
 
-            if Diode.dev_mode?() do
-              Chain.Worker.work()
-            end
+          cond do
+            err == nil or allow_high_nonce ->
+              case Chain.Pool.add_transaction(tx, true) do
+                {:error, :pool_full} ->
+                  result(nil, 503, %{"message" => "Transaction pool is full", "code" => -32005})
 
-            res = Base16.encode(Chain.Transaction.hash(tx))
-            result(res, 200)
-          else
-            {res, code, err}
+                {:error, :sender_pool_full} ->
+                  result(nil, 429, %{
+                    "message" => "Sender transaction pool limit reached",
+                    "code" => -32005
+                  })
+
+                _tx ->
+                  if Diode.dev_mode?() do
+                    Chain.Worker.work()
+                  end
+
+                  res = Base16.encode(Chain.Transaction.hash(tx))
+                  result(res, 200)
+              end
+
+            err["code"] == -32001 ->
+              result(nil, 400, %{
+                "message" => "Transaction failed: nonce gap too large",
+                "code" => -32001
+              })
+
+            true ->
+              {res, code, err}
           end
         end
 
@@ -364,13 +404,17 @@ defmodule Network.Rpc do
         end
 
       "eth_getLogs" ->
-        [%{"fromBlock" => blockRef}] = params
+        case parse_get_logs_ref(params) do
+          {:ok, ref} ->
+            try do
+              with_block(ref, &Block.logs/1)
+              |> result()
+            catch
+              :notfound -> result([])
+            end
 
-        try do
-          with_block(blockRef, &Block.logs/1)
-          |> result()
-        catch
-          :notfound -> result([])
+          :error ->
+            result(nil, 400, %{"message" => "Invalid eth_getLogs params", "code" => -32602})
         end
 
       # eth_getLogs [#{<<"fromBlock">> => <<"0x7">>}]
@@ -617,13 +661,23 @@ defmodule Network.Rpc do
         wallet = Enum.find(Diode.wallets(), fn w -> Wallet.address!(w) == from end)
         tx = create_transaction(wallet, data, opts)
 
-        Chain.Pool.add_transaction(tx, true)
+        case Chain.Pool.add_transaction(tx, true) do
+          {:error, :pool_full} ->
+            result(nil, 503, %{"message" => "Transaction pool is full", "code" => -32005})
 
-        if Diode.dev_mode?() do
-          Chain.Worker.work()
+          {:error, :sender_pool_full} ->
+            result(nil, 429, %{
+              "message" => "Sender transaction pool limit reached",
+              "code" => -32005
+            })
+
+          _tx ->
+            if Diode.dev_mode?() do
+              Chain.Worker.work()
+            end
+
+            result(Chain.Transaction.hash(tx))
         end
-
-        result(Chain.Transaction.hash(tx))
 
       _ ->
         nil
@@ -673,6 +727,34 @@ defmodule Network.Rpc do
         nil
     end
   end
+
+  defp parse_get_logs_ref([%{"blockHash" => <<hash::binary-size(32)>>}]), do: {:ok, hash}
+
+  defp parse_get_logs_ref([%{"blockHash" => <<"0x", hex::binary-size(64)>>}]) do
+    case Base.decode16(hex, case: :mixed) do
+      {:ok, bin} -> {:ok, bin}
+      :error -> :error
+    end
+  end
+
+  defp parse_get_logs_ref([%{"fromBlock" => ref}]) when ref in ["latest", "earliest", "pending"],
+    do: {:ok, ref}
+
+  defp parse_get_logs_ref([%{"fromBlock" => n}]) when is_integer(n) and n >= 0, do: {:ok, n}
+
+  defp parse_get_logs_ref([%{"fromBlock" => <<hash::binary-size(32)>>}]), do: {:ok, hash}
+
+  defp parse_get_logs_ref([%{"fromBlock" => <<"0x", hex::binary>>}]) when byte_size(hex) > 0 do
+    padded = if rem(byte_size(hex), 2) == 1, do: "0" <> hex, else: hex
+
+    case Base.decode16(padded, case: :mixed) do
+      {:ok, bin} when byte_size(hex) == 64 and byte_size(bin) == 32 -> {:ok, bin}
+      {:ok, bin} -> {:ok, :binary.decode_unsigned(bin)}
+      :error -> :error
+    end
+  end
+
+  defp parse_get_logs_ref(_), do: :error
 
   defp get_account([address, ref]) do
     address = Base16.decode(address)

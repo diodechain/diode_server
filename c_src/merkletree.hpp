@@ -6,6 +6,7 @@
 #include <sstream>
 #include <iomanip>
 #include <list>
+#include <stdexcept>
 
 #include "item_pool.hpp"
 #include "preallocator.hpp"
@@ -19,14 +20,17 @@ typedef std::vector<uint8_t> bin_t;
 class Tree;
 
 struct bits_t {
-    uint8_t m_value[16];
+    uint8_t m_value[32];
     size_t m_value_size;
     size_t m_size;
 
 public:
-    bits_t() : m_value_size(0), m_size(0) {}
+    bits_t() : m_value{0}, m_value_size(0), m_size(0) {}
 
     uint8_t byte(size_t index) {
+        if (index >= sizeof(m_value)) {
+            throw std::out_of_range("bits_t byte index out of range");
+        }
         return m_value[index];
     }
 
@@ -39,6 +43,9 @@ public:
     }
 
     bool bit(int index) {
+        if (index < 0 || static_cast<size_t>(index) >= sizeof(m_value) * 8) {
+            throw std::out_of_range("bits_t bit index out of range");
+        }
         int elem = index / (sizeof(m_value[0]) * 8);
         int bit = 7 - (index % (sizeof(m_value[0]) * 8));
         return (m_value[elem] & (1 << bit)) != 0;
@@ -49,6 +56,9 @@ public:
     }
 
     void push_back(bool bit) {
+        if (m_size >= sizeof(m_value) * 8) {
+            throw std::length_error("bits_t prefix exceeds 256 bits");
+        }
         if (m_size + 1 > m_value_size * sizeof(m_value[0]) * 8) {
             m_value[m_value_size] = 0;
             m_value_size++;
@@ -83,9 +93,12 @@ public:
         return data() + sizeof(value);
     }
 
-    bool bit(int index) {
-        int elem = index / (sizeof(value[0]) * 8);
-        int bit = 7 - (index % (sizeof(value[0]) * 8));
+    bool bit(size_t index) {
+        if (index >= sizeof(value) * 8) {
+            throw std::out_of_range("uint256_t bit index out of range");
+        }
+        size_t elem = index / (sizeof(value[0]) * 8);
+        int bit = 7 - static_cast<int>(index % (sizeof(value[0]) * 8));
         return (value[elem] & (1 << bit)) != 0;
     }
 
@@ -165,10 +178,16 @@ public:
     ~pair_list_t() { clear(); }
 
     void push_back_no_delete(pair_t *pair) {
+        if (m_size >= LEAF_SIZE + 1) {
+            throw std::length_error("pair_list_t overflow");
+        }
         m_pairs[m_size++] = pair;
     }
 
     void push_back(pair_t &pair) {
+        if (m_size >= LEAF_SIZE + 1) {
+            throw std::length_error("pair_list_t overflow");
+        }
         auto new_pair = m_allocator.new_item();
         *new_pair = pair;
         m_pairs[m_size++] = new_pair;
@@ -199,6 +218,9 @@ public:
     }
 
     void insert(size_t index, pair_t &pair) {
+        if (m_size >= LEAF_SIZE + 1 || index > m_size) {
+            throw std::length_error("pair_list_t insert out of range");
+        }
         for (size_t i = m_size; i > index; i--) {
             m_pairs[i] = m_pairs[i - 1];
         }
@@ -273,7 +295,7 @@ public:
     ItemId root_id;
 
     void split_node(ItemId tree_id);
-    void update_merkle_hash_count(ItemId item_id, bin_t &binary_buffer);
+    ItemId update_merkle_hash_count(ItemId item_id, bin_t &binary_buffer);
     void bucket_to_leafes(Item &item, bin_t &binary_buffer);
 
     Item *node(ItemId id) { return pool->get(id); }
@@ -313,7 +335,7 @@ public:
 
 private:
     ItemId insert_path(ItemId node_id, pair_t &pair);
-    void update_merkle_hash_count_nolock(ItemId item_id, bin_t &binary_buffer);
+    ItemId update_merkle_hash_count_nolock(ItemId item_id, bin_t &binary_buffer);
     void split_node_nolock(ItemId tree_id);
     ItemId fork_for_write_nolock(ItemId id);
 };

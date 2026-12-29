@@ -92,11 +92,12 @@ void to_erl(bin_t &binary, bin_t &value) {
 }
 
 void to_erl(bin_t &binary, uint8_t *begin, uint8_t *end) {
+    uint32_t len = static_cast<uint32_t>(end - begin);
     binary.push_back(109);
-    binary.push_back(0);
-    binary.push_back(0);
-    binary.push_back(0);
-    binary.push_back(end - begin);
+    binary.push_back(static_cast<uint8_t>((len >> 24) & 0xFF));
+    binary.push_back(static_cast<uint8_t>((len >> 16) & 0xFF));
+    binary.push_back(static_cast<uint8_t>((len >> 8) & 0xFF));
+    binary.push_back(static_cast<uint8_t>(len & 0xFF));
     binary.insert(binary.end(), begin, end);
 }
 
@@ -179,7 +180,7 @@ void map_put(pair_list_t &map, pair_t &new_pair) {
     map.push_back(new_pair);
 }
 
-bool decide(pair_t &pair, uint8_t prefix_len) {
+bool decide(pair_t &pair, size_t prefix_len) {
     return pair.key_hash.bit(prefix_len) == LEFT;
 }
 
@@ -258,28 +259,46 @@ Tree::~Tree() {
 }
 
 ItemId Tree::insert_path(ItemId node_id, pair_t &pair) {
+    ItemId orig_id = node_id;
     node_id = fork_for_write_nolock(node_id);
-    Item *node = pool->get_nolock(node_id);
-    if (node->is_leaf) {
-        if (pair.value.is_null()) {
-            map_delete(*node->leaf_bucket, pair.key);
-        } else {
-            map_put(*node->leaf_bucket, pair);
-            split_node_nolock(node_id);
+    bool cloned = (node_id != orig_id);
+    try {
+        Item *node = pool->get_nolock(node_id);
+        if (node->is_leaf) {
+            if (pair.value.is_null()) {
+                map_delete(*node->leaf_bucket, pair.key);
+            } else {
+                bool existed = (map_get(*node->leaf_bucket, pair.key) != nullptr);
+                map_put(*node->leaf_bucket, pair);
+                try {
+                    split_node_nolock(node_id);
+                } catch (...) {
+                    if (!cloned && !existed) {
+                        map_delete(*node->leaf_bucket, pair.key);
+                    }
+                    throw;
+                }
+            }
+            node->dirty = true;
+            return node_id;
         }
-        node->dirty = true;
-        return node_id;
-    }
-    if (decide(pair, node->prefix.size())) {
-        ItemId newL = insert_path(node->left_id, pair);
-        pool->set_left_nolock(node_id, newL);
+        if (decide(pair, node->prefix.size())) {
+            ItemId newL = insert_path(node->left_id, pair);
+            pool->set_left_nolock(node_id, newL);
+            pool->get_nolock(node_id)->dirty = true;
+            return node_id;
+        }
+        ItemId newR = insert_path(node->right_id, pair);
+        pool->set_right_nolock(node_id, newR);
         pool->get_nolock(node_id)->dirty = true;
         return node_id;
+    } catch (...) {
+        if (cloned) {
+            pool->incr_ref_nolock(node_id);
+            pool->decr_ref_nolock(node_id);
+        }
+        throw;
     }
-    ItemId newR = insert_path(node->right_id, pair);
-    pool->set_right_nolock(node_id, newR);
-    pool->get_nolock(node_id)->dirty = true;
-    return node_id;
 }
 
 void Tree::split_node_nolock(ItemId tree_id) {
@@ -289,24 +308,53 @@ void Tree::split_node_nolock(ItemId tree_id) {
     }
 
     ItemId L = pool->alloc_leaf_nolock(*this);
-    ItemId R = pool->alloc_leaf_nolock(*this);
-    Item *tl = pool->get_nolock(L);
-    Item *tr = pool->get_nolock(R);
-    tl->prefix = t->prefix;
-    tl->prefix.push_back(LEFT);
-    tr->prefix = t->prefix;
-    tr->prefix.push_back(RIGHT);
+    ItemId R = kItemNull;
+    try {
+        R = pool->alloc_leaf_nolock(*this);
+        Item *tl = pool->get_nolock(L);
+        Item *tr = pool->get_nolock(R);
+        tl->prefix = t->prefix;
+        tl->prefix.push_back(LEFT);
+        tr->prefix = t->prefix;
+        tr->prefix.push_back(RIGHT);
 
-    for (pair_t *pair : *t->leaf_bucket) {
-        if (decide(*pair, t->prefix.size())) {
-            tl->leaf_bucket->push_back_no_delete(pair);
-        } else {
-            tr->leaf_bucket->push_back_no_delete(pair);
+        for (pair_t *pair : *t->leaf_bucket) {
+            if (decide(*pair, t->prefix.size())) {
+                tl->leaf_bucket->push_back_no_delete(pair);
+            } else {
+                tr->leaf_bucket->push_back_no_delete(pair);
+            }
         }
-    }
 
-    split_node_nolock(L);
-    split_node_nolock(R);
+        split_node_nolock(L);
+        split_node_nolock(R);
+    } catch (...) {
+        // Clear borrowed pair pointers before freeing unlinked subtrees so
+        // t->leaf_bucket remains sole owner and no double-free occurs.
+        auto detach_pairs = [this](auto &self, ItemId id) -> void {
+            Item *node = pool->get_nolock(id);
+            if (!node) {
+                return;
+            }
+            if (node->is_leaf) {
+                if (node->leaf_bucket) {
+                    node->leaf_bucket->clear_no_delete();
+                }
+            } else {
+                self(self, node->left_id);
+                self(self, node->right_id);
+            }
+        };
+        detach_pairs(detach_pairs, L);
+        pool->incr_ref_nolock(L);
+        pool->decr_ref_nolock(L);
+        if (R != kItemNull) {
+            detach_pairs(detach_pairs, R);
+            pool->incr_ref_nolock(R);
+            pool->decr_ref_nolock(R);
+        }
+        throw;
+    }
 
     t->leaf_bucket->clear_no_delete();
     delete t->leaf_bucket;
@@ -414,63 +462,92 @@ void Tree::bucket_to_leafes(Item &item, bin_t &binary_buffer) {
     }
 }
 
-void Tree::update_merkle_hash_count_nolock(ItemId item_id, bin_t &binary_buffer) {
+ItemId Tree::update_merkle_hash_count_nolock(ItemId item_id, bin_t &binary_buffer) {
     if (item_id == kItemNull) {
-        return;
+        return kItemNull;
     }
     Item *item = pool->get_nolock(item_id);
     if (!item->dirty) {
-        return;
+        return item_id;
     }
-    Item &it = *item;
-    if (it.is_leaf) {
-        if (it.leaf_bucket->size() > LEAF_SIZE) {
-            split_node_nolock(item_id);
-            update_merkle_hash_count_nolock(item_id, binary_buffer);
-        } else {
-            bucket_to_leafes(it, binary_buffer);
-            it.hash_count = it.leaf_bucket->size();
-        }
-    } else {
-        update_merkle_hash_count_nolock(it.left_id, binary_buffer);
-        update_merkle_hash_count_nolock(it.right_id, binary_buffer);
-        Item *left = pool->get_nolock(it.left_id);
-        Item *right = pool->get_nolock(it.right_id);
-        it.hash_count = left->hash_count + right->hash_count;
-        uint256_t *hv = it.ensure_hashes();
-        if (it.hash_count <= LEAF_SIZE) {
-            if (!it.leaf_bucket) {
-                it.leaf_bucket = new pair_list_t(*it.m_tree);
-            }
-            std::function<void(pair_t &)> copy_fn = [&it](pair_t &pair) {
-                map_put(*it.leaf_bucket, pair);
-            };
-            item_each_nolock(pool.get(), left, copy_fn);
-            item_each_nolock(pool.get(), right, copy_fn);
-            pool->set_left_nolock(item_id, kItemNull);
-            pool->set_right_nolock(item_id, kItemNull);
-            it.is_leaf = true;
-            bucket_to_leafes(it, binary_buffer);
-        } else {
-            uint256_t *lh = left->ensure_hashes();
-            uint256_t *rh = right->ensure_hashes();
-            for (int i = 0; i < LEAF_SIZE; i++) {
-                hv[i] = signature(lh[i], rh[i], binary_buffer);
-            }
-        }
+    // Never mutate shared nodes in place (e.g., collapsing an internal node into a leaf
+    // or writing dirty hash_values across concurrently hashed forked trees).
+    bool cloned = false;
+    if (!pool->is_unique_nolock(item_id)) {
+        ItemId new_id = fork_for_write_nolock(item_id);
+        cloned = (new_id != item_id);
+        item_id = new_id;
+        item = pool->get_nolock(item_id);
     }
-    it.dirty = false;
+    try {
+        Item &it = *item;
+        if (it.is_leaf) {
+            if (it.leaf_bucket->size() > LEAF_SIZE) {
+                split_node_nolock(item_id);
+                return update_merkle_hash_count_nolock(item_id, binary_buffer);
+            } else {
+                bucket_to_leafes(it, binary_buffer);
+                it.hash_count = it.leaf_bucket->size();
+            }
+        } else {
+            ItemId new_left = update_merkle_hash_count_nolock(it.left_id, binary_buffer);
+            if (new_left != it.left_id) {
+                pool->set_left_nolock(item_id, new_left);
+            }
+            ItemId new_right = update_merkle_hash_count_nolock(it.right_id, binary_buffer);
+            if (new_right != it.right_id) {
+                pool->set_right_nolock(item_id, new_right);
+            }
+            Item *left = pool->get_nolock(it.left_id);
+            Item *right = pool->get_nolock(it.right_id);
+            it.hash_count = left->hash_count + right->hash_count;
+            uint256_t *hv = it.ensure_hashes();
+            if (it.hash_count <= LEAF_SIZE) {
+                if (!it.leaf_bucket) {
+                    it.leaf_bucket = new pair_list_t(*this);
+                }
+                std::function<void(pair_t &)> copy_fn = [&it](pair_t &pair) {
+                    map_put(*it.leaf_bucket, pair);
+                };
+                item_each_nolock(pool.get(), left, copy_fn);
+                item_each_nolock(pool.get(), right, copy_fn);
+                pool->set_left_nolock(item_id, kItemNull);
+                pool->set_right_nolock(item_id, kItemNull);
+                it.is_leaf = true;
+                bucket_to_leafes(it, binary_buffer);
+            } else {
+                uint256_t *lh = left->ensure_hashes();
+                uint256_t *rh = right->ensure_hashes();
+                for (int i = 0; i < LEAF_SIZE; i++) {
+                    hv[i] = signature(lh[i], rh[i], binary_buffer);
+                }
+            }
+        }
+        it.dirty = false;
+        return item_id;
+    } catch (...) {
+        if (cloned) {
+            pool->incr_ref_nolock(item_id);
+            pool->decr_ref_nolock(item_id);
+        }
+        throw;
+    }
 }
 
-void Tree::update_merkle_hash_count(ItemId item_id, bin_t &binary_buffer) {
+ItemId Tree::update_merkle_hash_count(ItemId item_id, bin_t &binary_buffer) {
     auto lock = pool->lock_pool();
-    update_merkle_hash_count_nolock(item_id, binary_buffer);
+    return update_merkle_hash_count_nolock(item_id, binary_buffer);
 }
 
 uint256_t Tree::root_hash() {
     auto lock = pool->lock_pool();
     bin_t binary_buffer;
-    update_merkle_hash_count_nolock(root_id, binary_buffer);
+    ItemId new_root = update_merkle_hash_count_nolock(root_id, binary_buffer);
+    if (new_root != root_id) {
+        pool->decr_ref_nolock(root_id);
+        root_id = new_root;
+        pool->incr_ref_nolock(root_id);
+    }
 
     binary_buffer.clear();
     uint256_t *hv = pool->get_nolock(root_id)->ensure_hashes();
@@ -481,7 +558,12 @@ uint256_t Tree::root_hash() {
 uint256_t* Tree::root_hashes() {
     auto lock = pool->lock_pool();
     bin_t binary_buffer;
-    update_merkle_hash_count_nolock(root_id, binary_buffer);
+    ItemId new_root = update_merkle_hash_count_nolock(root_id, binary_buffer);
+    if (new_root != root_id) {
+        pool->decr_ref_nolock(root_id);
+        root_id = new_root;
+        pool->incr_ref_nolock(root_id);
+    }
     return pool->get_nolock(root_id)->ensure_hashes();
 }
 
@@ -524,11 +606,13 @@ proof_t make_hash_proof(uint256_t &hash) {
     return ret;
 }
 
-proof_t do_get_proofs(Tree &tree, Item &item, pair_t &pair) {
+static proof_t do_get_proofs(Tree &tree, ItemId item_id, pair_t &pair) {
     proof_t ret;
-    if (item.is_leaf) {
+    Item *item_ptr = tree.pool->get_nolock(item_id);
+    assert(!item_ptr->dirty);
+    if (item_ptr->is_leaf) {
         Leaf leaf(tree);
-        bucket_to_leaf(item, leaf, hash_to_leafindex(pair));
+        bucket_to_leaf(*item_ptr, leaf, hash_to_leafindex(pair));
 
         ret.type = 2;
         leaf.to_erl_ext(ret.term);
@@ -536,20 +620,18 @@ proof_t do_get_proofs(Tree &tree, Item &item, pair_t &pair) {
     }
 
     ret.type = 0;
-    bin_t buf;
-    tree.update_merkle_hash_count(item.left_id, buf);
-    tree.update_merkle_hash_count(item.right_id, buf);
-    Item *left = tree.pool->get_nolock(item.left_id);
-    Item *right = tree.pool->get_nolock(item.right_id);
+    Item *left = tree.pool->get_nolock(item_ptr->left_id);
+    Item *right = tree.pool->get_nolock(item_ptr->right_id);
+    assert(!left->dirty && !right->dirty);
     uint256_t *rl = right->ensure_hashes();
     uint256_t *ll = left->ensure_hashes();
     int idx = hash_to_leafindex(pair);
-    if (decide(pair, item.prefix.size())) {
-        ret.left = std::make_unique<proof_t>(do_get_proofs(tree, *left, pair));
+    if (decide(pair, item_ptr->prefix.size())) {
+        ret.left = std::make_unique<proof_t>(do_get_proofs(tree, item_ptr->left_id, pair));
         ret.right = std::make_unique<proof_t>(make_hash_proof(rl[idx]));
     } else {
         ret.left = std::make_unique<proof_t>(make_hash_proof(ll[idx]));
-        ret.right = std::make_unique<proof_t>(do_get_proofs(tree, *right, pair));
+        ret.right = std::make_unique<proof_t>(do_get_proofs(tree, item_ptr->right_id, pair));
     }
 
     return ret;
@@ -559,8 +641,13 @@ proof_t Tree::get_proofs(bin_t& key) {
     pair_t pair(key);
     auto lock = pool->lock_pool();
     bin_t binary_buffer;
-    update_merkle_hash_count_nolock(root_id, binary_buffer);
-    return do_get_proofs(*this, *pool->get_nolock(root_id), pair);
+    ItemId new_root = update_merkle_hash_count_nolock(root_id, binary_buffer);
+    if (new_root != root_id) {
+        pool->decr_ref_nolock(root_id);
+        root_id = new_root;
+        pool->incr_ref_nolock(root_id);
+    }
+    return do_get_proofs(*this, root_id, pair);
 }
 
 pair_t* Tree::get_item(bin_t &&key) {

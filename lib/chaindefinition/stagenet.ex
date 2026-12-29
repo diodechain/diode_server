@@ -49,7 +49,8 @@ defmodule ChainDefinition.Stagenet do
       min_diversity: 0,
       min_transaction_fee: false,
       allow_contract_override: true,
-      double_spend_delegatecall: true
+      double_spend_delegatecall: true,
+      stake_finality_blocks: 175_200
     }
   end
 
