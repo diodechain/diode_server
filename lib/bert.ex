@@ -28,8 +28,7 @@ defmodule BertInt do
   end
 
   @default_max_decompressed_bytes 64 * 1024 * 1024
-  @zlib_chunk_bytes 4096
-  @zstd_chunk_bytes 64
+  @zstd_chunk_bytes 65_536
 
   # Custom impl of :zlib.zip() for faster compression
   @spec decode!(binary(), pos_integer()) :: any()
@@ -62,20 +61,16 @@ defmodule BertInt do
     try do
       :ok = :zlib.inflateInit(z, -15)
 
-      case safe_inflate_init(z, term) do
+      case safe_inflate_step(z, term) do
         :not_zlib ->
           :not_zlib
 
-        {:continue, chunk, next_rest, output} ->
-          {:ok, check_and_continue_inflate(z, chunk, next_rest, output, [], 0, max_bytes)}
+        {:continue, output} ->
+          total = check_decompressed_size!(output, 0, max_bytes, "zlib")
+          {:ok, drain_zlib_inflate(z, [output], total, max_bytes)}
 
         {:finished, output} ->
-          total = :erlang.iolist_size(output)
-
-          if total > max_bytes do
-            raise ArgumentError, "decompressed zlib payload exceeds max size (#{max_bytes})"
-          end
-
+          _total = check_decompressed_size!(output, 0, max_bytes, "zlib")
           {:ok, :erlang.iolist_to_binary(output)}
       end
     after
@@ -83,12 +78,10 @@ defmodule BertInt do
     end
   end
 
-  defp safe_inflate_init(z, term) do
-    {chunk, next_rest} = split_chunk(term, @zlib_chunk_bytes)
-
+  defp safe_inflate_step(z, data) do
     try do
-      case :zlib.safeInflate(z, chunk) do
-        {:continue, output} -> {:continue, chunk, next_rest, output}
+      case :zlib.safeInflate(z, data) do
+        {:continue, output} -> {:continue, output}
         {:finished, output} -> {:finished, output}
         {:need_dictionary, _adler, _output} -> :need_dictionary
       end
@@ -101,41 +94,19 @@ defmodule BertInt do
     end
   end
 
-  defp check_and_continue_inflate(z, chunk, next_rest, output, acc, total, max_bytes) do
-    out_size = :erlang.iolist_size(output)
-    new_total = total + out_size
-
-    if new_total > max_bytes do
-      raise ArgumentError, "decompressed zlib payload exceeds max size (#{max_bytes})"
-    end
-
-    if chunk == <<>> and out_size == 0 do
-      raise ArgumentError, "truncated zlib payload"
-    end
-
-    inflate_loop(z, next_rest, [output | acc], new_total, max_bytes)
-  end
-
-  defp split_chunk(data, chunk_size) when byte_size(data) > chunk_size do
-    {binary_part(data, 0, chunk_size),
-     binary_part(data, chunk_size, byte_size(data) - chunk_size)}
-  end
-
-  defp split_chunk(data, _chunk_size), do: {data, <<>>}
-
-  defp inflate_loop(z, rest, acc, total, max_bytes) do
-    {chunk, next_rest} = split_chunk(rest, @zlib_chunk_bytes)
-
-    case :zlib.safeInflate(z, chunk) do
+  defp drain_zlib_inflate(z, acc, total, max_bytes) do
+    case :zlib.safeInflate(z, []) do
       {:continue, output} ->
-        check_and_continue_inflate(z, chunk, next_rest, output, acc, total, max_bytes)
+        new_total = check_decompressed_size!(output, total, max_bytes, "zlib")
+
+        if :erlang.iolist_size(output) == 0 do
+          raise ArgumentError, "truncated zlib payload"
+        end
+
+        drain_zlib_inflate(z, [output | acc], new_total, max_bytes)
 
       {:finished, output} ->
-        new_total = total + :erlang.iolist_size(output)
-
-        if new_total > max_bytes do
-          raise ArgumentError, "decompressed zlib payload exceeds max size (#{max_bytes})"
-        end
+        _new_total = check_decompressed_size!(output, total, max_bytes, "zlib")
 
         acc
         |> then(&[output | &1])
@@ -145,6 +116,20 @@ defmodule BertInt do
       {:need_dictionary, _adler, _output} ->
         raise ArgumentError, "zlib dictionary streams are not supported"
     end
+  end
+
+  defp check_decompressed_size!(output, total, max_bytes, codec) do
+    new_total = total + :erlang.iolist_size(output)
+
+    if new_total > max_bytes do
+      raise ArgumentError, "decompressed #{codec} payload exceeds max size (#{max_bytes})"
+    end
+
+    new_total
+  end
+
+  defp bounded_zstd_decompress!(<<40, 181, 47, 253>>, _max_bytes) do
+    raise ArgumentError, "truncated zstd payload"
   end
 
   defp bounded_zstd_decompress!(<<40, 181, 47, 253, fhd, rest::binary>> = data, max_bytes) do
@@ -161,30 +146,26 @@ defmodule BertInt do
     zstd_stream_loop(ctx, data, [], 0, max_bytes)
   end
 
+  defp split_chunk(data, chunk_size) when byte_size(data) > chunk_size do
+    {binary_part(data, 0, chunk_size),
+     binary_part(data, chunk_size, byte_size(data) - chunk_size)}
+  end
+
+  defp split_chunk(data, _chunk_size), do: {data, <<>>}
+
   defp zstd_stream_loop(_ctx, <<>>, acc, _total, _max_bytes) do
     acc |> Enum.reverse() |> :erlang.iolist_to_binary()
   end
 
   defp zstd_stream_loop(ctx, rest, acc, total, max_bytes) do
-    {chunk, next_rest} =
-      if byte_size(rest) > @zstd_chunk_bytes do
-        {binary_part(rest, 0, @zstd_chunk_bytes),
-         binary_part(rest, @zstd_chunk_bytes, byte_size(rest) - @zstd_chunk_bytes)}
-      else
-        {rest, <<>>}
-      end
+    {chunk, next_rest} = split_chunk(rest, @zstd_chunk_bytes)
 
     case :ezstd.decompress_streaming(ctx, chunk) do
       {:error, reason} ->
         raise ArgumentError, "zstd decompression failed: #{inspect(reason)}"
 
       output ->
-        new_total = total + :erlang.iolist_size(output)
-
-        if new_total > max_bytes do
-          raise ArgumentError, "decompressed zstd payload exceeds max size (#{max_bytes})"
-        end
-
+        new_total = check_decompressed_size!(output, total, max_bytes, "zstd")
         zstd_stream_loop(ctx, next_rest, [output | acc], new_total, max_bytes)
     end
   end
