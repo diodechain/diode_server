@@ -28,7 +28,10 @@ defmodule BertInt do
   end
 
   @default_max_decompressed_bytes 64 * 1024 * 1024
-  @default_zstd_window_log_max 23
+  # Max window for no-FCS / multi-segment streaming frames (4 MiB). Single-segment frames
+  # (window == known content size <= max_bytes) are allowed up to the content size.
+  @streaming_zstd_window_log_max 22
+  @single_segment_zstd_window_log_max 27
   @zstd_chunk_bytes 65_536
 
   # Custom impl of :zlib.zip() for faster compression
@@ -37,8 +40,14 @@ defmodule BertInt do
 
   def decode!(<<40, 181, 47, 253, _::binary>> = zstd_term, max_bytes)
       when is_integer(max_bytes) and max_bytes > 0 do
-    zstd_term
-    |> bounded_zstd_decompress!(max_bytes)
+    # ZSTD_DCtx buffers are allocated via enif_alloc (invisible to BEAM GC accounting) and
+    # are only released when the context resource is collected, so force a collection to
+    # keep repeated small frames from accumulating hundreds of MiB per process.
+    try do
+      bounded_zstd_decompress!(zstd_term, max_bytes)
+    after
+      :erlang.garbage_collect()
+    end
     |> safe_binary_to_term!(max_bytes)
   end
 
@@ -207,27 +216,21 @@ defmodule BertInt do
   end
 
   defp bounded_zstd_decompress!(<<40, 181, 47, 253, fhd, rest::binary>> = data, max_bytes) do
-    max_window_log = zstd_window_log_max(max_bytes)
-    content_size_info = validate_single_zstd_frame!(fhd, rest, max_window_log)
+    {content_size, window_log} = validate_single_zstd_frame!(fhd, rest, max_bytes)
 
-    case content_size_info do
-      {:ok, content_size} when content_size > max_bytes ->
+    case content_size do
+      {:ok, size} when size > max_bytes ->
         raise ArgumentError,
-              "decompressed zstd payload exceeds max size (#{content_size} > #{max_bytes})"
+              "decompressed zstd payload exceeds max size (#{size} > #{max_bytes})"
 
       _ ->
         :ok
     end
 
     ctx = :ezstd.create_decompression_context(@zstd_chunk_bytes)
-    :ok = :ezstd.set_decompression_parameter(ctx, :zstd_d_window_log_max, max_window_log)
+    :ok = :ezstd.set_decompression_parameter(ctx, :zstd_d_window_log_max, window_log)
 
     zstd_chunk_loop(ctx, data, 0, [], 0, max_bytes)
-  end
-
-  defp zstd_window_log_max(max_bytes) do
-    bits = max_bytes |> max(1024) |> :math.log2() |> Float.ceil() |> trunc()
-    bits |> max(22) |> min(@default_zstd_window_log_max)
   end
 
   # Drive :ezstd_nif.decompress_streaming_chunk/3 directly so we enforce max_bytes
@@ -253,13 +256,15 @@ defmodule BertInt do
 
   # RFC 8878 §3.1.1 single-frame structural validation: rejects truncated frames,
   # unclosed streams, reserved block types, trailing garbage, and concatenated frames.
-  defp validate_single_zstd_frame!(fhd, rest, max_window_log) do
-    {content_size, checksum_flag, blocks} = parse_zstd_frame_header!(fhd, rest, max_window_log)
+  defp validate_single_zstd_frame!(fhd, rest, max_bytes) do
+    {content_size, window_log, checksum_flag, blocks} =
+      parse_zstd_frame_header!(fhd, rest, max_bytes)
+
     validate_zstd_blocks!(blocks, checksum_flag)
-    content_size
+    {content_size, window_log}
   end
 
-  defp parse_zstd_frame_header!(fhd, rest, max_window_log) do
+  defp parse_zstd_frame_header!(fhd, rest, max_bytes) do
     fcs_flag = Bitwise.bsr(fhd, 6)
     single_segment = Bitwise.band(Bitwise.bsr(fhd, 5), 1)
     reserved = Bitwise.band(Bitwise.bsr(fhd, 3), 1)
@@ -294,20 +299,6 @@ defmodule BertInt do
       raise ArgumentError, "truncated zstd frame header"
     end
 
-    if single_segment == 0 do
-      <<window_desc, _::binary>> = rest
-      exponent = Bitwise.bsr(window_desc, 3)
-      mantissa = Bitwise.band(window_desc, 7)
-      window_base = Bitwise.bsl(1, 10 + exponent)
-      window_size = window_base + Bitwise.bsr(window_base, 3) * mantissa
-      max_window_size = Bitwise.bsl(1, max_window_log)
-
-      if window_size > max_window_size do
-        raise ArgumentError,
-              "zstd frame window size (#{window_size}) exceeds max allowed (#{max_window_size})"
-      end
-    end
-
     <<_::binary-size(skip), raw_fcs::binary-size(fcs_bytes), blocks::binary>> = rest
 
     content_size =
@@ -318,7 +309,40 @@ defmodule BertInt do
         {:ok, if(fcs_bytes == 2, do: val + 256, else: val)}
       end
 
-    {content_size, checksum_flag, blocks}
+    window_log =
+      if single_segment == 0 do
+        <<window_desc, _::binary>> = rest
+        exponent = Bitwise.bsr(window_desc, 3)
+        mantissa = Bitwise.band(window_desc, 7)
+        window_base = Bitwise.bsl(1, 10 + exponent)
+        window_size = window_base + Bitwise.bsr(window_base, 3) * mantissa
+        max_window_size = Bitwise.bsl(1, @streaming_zstd_window_log_max)
+
+        if window_size > max_window_size do
+          raise ArgumentError,
+                "zstd frame window size (#{window_size}) exceeds max allowed (#{max_window_size})"
+        end
+
+        @streaming_zstd_window_log_max
+      else
+        # Single-segment: window == Frame_Content_Size. Bound by max_bytes before sizing.
+        {:ok, size} = content_size
+
+        if size > max_bytes do
+          raise ArgumentError,
+                "decompressed zstd payload exceeds max size (#{size} > #{max_bytes})"
+        end
+
+        size
+        |> max(1024)
+        |> :math.log2()
+        |> Float.ceil()
+        |> trunc()
+        |> max(10)
+        |> min(@single_segment_zstd_window_log_max)
+      end
+
+    {content_size, window_log, checksum_flag, blocks}
   end
 
   defp validate_zstd_blocks!(<<hdr::little-unsigned-size(24), rest::binary>>, checksum_flag) do

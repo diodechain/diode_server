@@ -155,6 +155,76 @@ defmodule SecurityBertTest do
     assert BertInt.decode!(frame, 1_000_000) == data
   end
 
+  test "BertInt.decode!/2 decodes single_segment zstd frames > 8 MiB at levels 20/22 under default max_bytes (R3-F1)" do
+    for {size, level} <- [{9_000_000, 20}, {9_000_000, 22}, {60_000_000, 22}] do
+      payload = :binary.copy(<<0>>, size)
+      enc = BertInt.encode_zstd!(payload, level)
+      # fhd bit 5 == Single_Segment_flag
+      assert <<40, 181, 47, 253, fhd, _::binary>> = enc
+      assert Bitwise.band(Bitwise.bsr(fhd, 5), 1) == 1
+      assert BertInt.decode!(enc) == payload
+    end
+
+    # Declared single-segment content size above max_bytes is still rejected pre-allocation
+    big = BertInt.encode_zstd!(:binary.copy(<<0>>, 9_000_000), 20)
+
+    assert_raise ArgumentError, ~r/exceeds max size/, fn ->
+      BertInt.decode!(big, 1_000_000)
+    end
+  end
+
+  test "BertInt.decode!/2 rejects truncated, unclosed, trailing, and multi-frame zstd" do
+    valid_etf = :erlang.term_to_binary(%{ok: 1})
+    valid_frame = :ezstd.compress(valid_etf)
+
+    # Valid single frame works
+    assert BertInt.decode!(valid_frame) == %{ok: 1}
+
+    # Truncated frame (last byte removed)
+    truncated = binary_part(valid_frame, 0, byte_size(valid_frame) - 1)
+
+    assert_raise ArgumentError, ~r/truncated zstd/, fn ->
+      BertInt.decode!(truncated)
+    end
+
+    # Unclosed streaming frame (missing end marker & checksum)
+    cctx = :ezstd.create_compression_context(65_536)
+    unclosed = :erlang.iolist_to_binary(:ezstd.compress_streaming(cctx, valid_etf))
+
+    assert_raise ArgumentError, ~r/truncated zstd/, fn ->
+      BertInt.decode!(unclosed)
+    end
+
+    # Multi-frame valid ETF concatenation
+    assert_raise ArgumentError, ~r/multi-frame zstd/, fn ->
+      BertInt.decode!(valid_frame <> valid_frame)
+    end
+
+    # Trailing garbage
+    assert_raise ArgumentError, ~r/trailing bytes/, fn ->
+      BertInt.decode!(valid_frame <> <<0, 1, 2>>)
+    end
+  end
+
+  test "BertInt.decode!/1 rejects 4-byte truncated zstd magic with ArgumentError" do
+    assert_raise ArgumentError, ~r/truncated zstd/, fn ->
+      BertInt.decode!(<<40, 181, 47, 253>>)
+    end
+  end
+
+  test "BertInt.decode!/2 rejects oversized raw binaries" do
+    oversized = :erlang.term_to_binary(:binary.copy(<<1>>, 200_000))
+
+    assert_raise ArgumentError, ~r/exceeds max size/, fn ->
+      BertInt.decode!(oversized, 100_000)
+    end
+  end
+end
+
+defmodule SecurityBertMemoryTest do
+  # async: false so global :erlang.memory(:system) deltas are not polluted by concurrent tests
+  use ExUnit.Case, async: false
+
   test "BertInt.decode!/2 rejects no-FCS streaming zstd bombs (incl. wlog=26 under 64 MiB default) without enif_alloc spikes (R2-F1, R2-F3)" do
     cctx = :ezstd.create_compression_context(65_536)
     zero_chunk = :binary.copy(<<0>>, 5_000_000)
@@ -252,50 +322,28 @@ defmodule SecurityBertTest do
     assert tiny_sys < 4_000_000
   end
 
-  test "BertInt.decode!/2 rejects truncated, unclosed, trailing, and multi-frame zstd" do
-    valid_etf = :erlang.term_to_binary(%{ok: 1})
-    valid_frame = :ezstd.compress(valid_etf)
+  test "BertInt.decode!/2 bounds enif_alloc growth for repeated tiny no-FCS zstd frames (R3-F2)" do
+    tiny_etf = :erlang.term_to_binary(:binary.copy(<<1>>, 100))
+    header = Bitwise.bor(1, Bitwise.bsl(byte_size(tiny_etf), 3))
 
-    # Valid single frame works
-    assert BertInt.decode!(valid_frame) == %{ok: 1}
+    # wlog=22 (0x60) is the maximum accepted no-FCS window; wlog=23 (0x68) must be rejected
+    ok_frame = <<40, 181, 47, 253, 0, 0x60, header::little-24, tiny_etf::binary>>
+    bad_frame = <<40, 181, 47, 253, 0, 0x68, header::little-24, tiny_etf::binary>>
 
-    # Truncated frame (last byte removed)
-    truncated = binary_part(valid_frame, 0, byte_size(valid_frame) - 1)
+    assert_raise ArgumentError, ~r/window size/, fn -> BertInt.decode!(bad_frame) end
 
-    assert_raise ArgumentError, ~r/truncated zstd/, fn ->
-      BertInt.decode!(truncated)
-    end
+    parent = self()
 
-    # Unclosed streaming frame (missing end marker & checksum)
-    cctx = :ezstd.create_compression_context(65_536)
-    unclosed = :erlang.iolist_to_binary(:ezstd.compress_streaming(cctx, valid_etf))
+    spawn_link(fn ->
+      before_sys = :erlang.memory(:system)
+      for _ <- 1..30, do: BertInt.decode!(ok_frame)
+      # ZSTD_DCtx resource destructors run asynchronously after the forced GC in decode!/2;
+      # once they settle nothing may remain allocated (no accumulation across frames).
+      Process.sleep(500)
+      send(parent, {:tiny_loop_sys_delta, :erlang.memory(:system) - before_sys})
+    end)
 
-    assert_raise ArgumentError, ~r/truncated zstd/, fn ->
-      BertInt.decode!(unclosed)
-    end
-
-    # Multi-frame valid ETF concatenation
-    assert_raise ArgumentError, ~r/multi-frame zstd/, fn ->
-      BertInt.decode!(valid_frame <> valid_frame)
-    end
-
-    # Trailing garbage
-    assert_raise ArgumentError, ~r/trailing bytes/, fn ->
-      BertInt.decode!(valid_frame <> <<0, 1, 2>>)
-    end
-  end
-
-  test "BertInt.decode!/1 rejects 4-byte truncated zstd magic with ArgumentError" do
-    assert_raise ArgumentError, ~r/truncated zstd/, fn ->
-      BertInt.decode!(<<40, 181, 47, 253>>)
-    end
-  end
-
-  test "BertInt.decode!/2 rejects oversized raw binaries" do
-    oversized = :erlang.term_to_binary(:binary.copy(<<1>>, 200_000))
-
-    assert_raise ArgumentError, ~r/exceeds max size/, fn ->
-      BertInt.decode!(oversized, 100_000)
-    end
+    assert_receive {:tiny_loop_sys_delta, delta}, 10_000
+    assert delta < 4_000_000
   end
 end
