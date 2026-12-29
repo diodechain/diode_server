@@ -16,6 +16,7 @@ defmodule Model.SyncSql do
   @purge_batch_size 500
   @max_vacuum_pages 100_000
   @sync_zstd_level 1
+  @async_index_rowid_threshold 100_000
 
   defstruct queue: %{}, worker: nil, cache: %{}, cache_order: :queue.new(), cache_size: 0
 
@@ -33,24 +34,20 @@ defmodule Model.SyncSql do
   end
 
   def init(_args) do
-    with_transaction(fn db ->
-      Sql.query!(db, """
+    Sql.query!(
+      __MODULE__,
+      """
           CREATE TABLE IF NOT EXISTS blocks (
             hash BLOB PRIMARY KEY,
             parent_hash BLOB,
             number INTEGER,
             data BLOB
           )
-      """)
+      """,
+      []
+    )
 
-      Sql.query!(db, """
-          CREATE INDEX IF NOT EXISTS idx_blocks_parent_hash ON blocks (parent_hash)
-      """)
-
-      Sql.query!(db, """
-          CREATE INDEX IF NOT EXISTS idx_blocks_number ON blocks (number)
-      """)
-    end)
+    ensure_indexes()
 
     # Never full-scan/decode the entire sync.sq3 table on startup (a 18+ GB table
     # OOMs/hangs BEAM). Invalid wire blocks are rejected on insert, skipped on
@@ -59,12 +56,56 @@ defmodule Model.SyncSql do
     {:ok, %SyncSql{worker: spawn_link(&worker/0)}}
   end
 
+  defp ensure_indexes() do
+    missing =
+      [
+        {"idx_blocks_parent_hash",
+         "CREATE INDEX IF NOT EXISTS idx_blocks_parent_hash ON blocks (parent_hash)"},
+        {"idx_blocks_number", "CREATE INDEX IF NOT EXISTS idx_blocks_number ON blocks (number)"}
+      ]
+      |> Enum.reject(fn {name, _sql} -> index_exists?(name) end)
+
+    if missing != [] do
+      max_rowid =
+        case query!("SELECT MAX(rowid) AS max_rowid FROM blocks", []) do
+          [[max_rowid: n]] when is_integer(n) -> n
+          _ -> 0
+        end
+
+      if max_rowid > @async_index_rowid_threshold do
+        Logger.info(
+          "SyncSql: building #{length(missing)} missing index(es) asynchronously (max_rowid=#{max_rowid})"
+        )
+
+        spawn(fn -> build_indexes_sequentially(missing) end)
+      else
+        build_indexes_sequentially(missing)
+      end
+    end
+  end
+
+  defp index_exists?(name) do
+    query!("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1 LIMIT 1", [name]) != []
+  end
+
+  defp build_indexes_sequentially(indexes) do
+    Enum.each(indexes, fn {name, sql} ->
+      Logger.info("SyncSql: creating index #{name}...")
+      Sql.query!(__MODULE__, sql, [])
+      Logger.info("SyncSql: index #{name} ready")
+    end)
+  end
+
   def handle_cast({:done_batch, hashes}, state = %SyncSql{queue: queue}) do
     {:noreply, %SyncSql{state | queue: Map.drop(queue, hashes)}}
   end
 
   def handle_cast({:done, hash}, state = %SyncSql{queue: queue}) do
     {:noreply, %SyncSql{state | queue: Map.delete(queue, hash)}}
+  end
+
+  def handle_cast(:clear_cache, %SyncSql{} = state) do
+    {:noreply, %SyncSql{state | cache: %{}, cache_order: :queue.new(), cache_size: 0}}
   end
 
   @doc """
@@ -105,47 +146,49 @@ defmodule Model.SyncSql do
     blocks
   end
 
-  defp worker_flush([]), do: :ok
-
   defp worker_flush(blocks) do
     all_hashes = Enum.map(blocks, &Chain.Block.hash/1)
 
-    blocks
-    |> Enum.filter(&accept_sync_block/1)
-    |> then(fn accepted ->
-      if accepted != [] do
-        with_transaction(fn db ->
-          accepted
-          |> Enum.chunk_every(50)
-          |> Enum.each(fn chunk ->
-            {placeholders, params} =
-              chunk
-              |> Enum.with_index()
-              |> Enum.map_reduce([], fn {block, idx}, acc ->
-                base = idx * 4
+    encoded_rows =
+      blocks
+      |> Enum.filter(&accept_sync_block/1)
+      |> Enum.map(fn block ->
+        # Compress outside the SQLite write transaction so Db.Sync is not
+        # blocked on CPU-bound zstd encoding.
+        {
+          Chain.Block.hash(block),
+          Chain.Block.parent_hash(block),
+          Chain.Block.number(block),
+          BertInt.encode_zstd!(block, @sync_zstd_level)
+        }
+      end)
 
-                {"(?#{base + 1}, ?#{base + 2}, ?#{base + 3}, ?#{base + 4})",
-                 [
-                   BertInt.encode_zstd!(block, @sync_zstd_level),
-                   Chain.Block.number(block),
-                   Chain.Block.parent_hash(block),
-                   Chain.Block.hash(block)
-                   | acc
-                 ]}
-              end)
+    if encoded_rows != [] do
+      with_transaction(fn db ->
+        encoded_rows
+        |> Enum.chunk_every(50)
+        |> Enum.each(fn chunk ->
+          {placeholders, params} =
+            chunk
+            |> Enum.with_index()
+            |> Enum.map_reduce([], fn {{hash, parent_hash, number, data}, idx}, acc ->
+              base = idx * 4
 
-            Sql.query!(
-              db,
-              "INSERT OR IGNORE INTO blocks (hash, parent_hash, number, data) VALUES " <>
-                Enum.join(placeholders, ","),
-              bind: Enum.reverse(params)
-            )
-          end)
+              {"(?#{base + 1}, ?#{base + 2}, ?#{base + 3}, ?#{base + 4})",
+               [data, number, parent_hash, hash | acc]}
+            end)
+
+          Sql.query!(
+            db,
+            "INSERT OR IGNORE INTO blocks (hash, parent_hash, number, data) VALUES " <>
+              Enum.join(placeholders, ","),
+            bind: Enum.reverse(params)
+          )
         end)
-      end
+      end)
+    end
 
-      GenServer.cast(__MODULE__, {:done_batch, all_hashes})
-    end)
+    GenServer.cast(__MODULE__, {:done_batch, all_hashes})
   end
 
   defp accept_sync_block(%Chain.Block{} = block) do
@@ -169,6 +212,12 @@ defmodule Model.SyncSql do
 
   def clean_before(peaknumber) do
     clean_before_loop(peaknumber)
+
+    if Process.whereis(__MODULE__) != nil do
+      GenServer.cast(__MODULE__, :clear_cache)
+    end
+
+    :ok
   end
 
   defp clean_before_loop(peaknumber) do
@@ -221,7 +270,7 @@ defmodule Model.SyncSql do
         %Chain.Block{} = oldest_blk ->
           oldest_num = Chain.Block.number(oldest_blk)
 
-          if is_integer(peak_num) and is_integer(oldest_num) and peak_num >= oldest_num do
+          if peak_num >= oldest_num do
             {max(oldest_num - 1, 0), max(peak_num - oldest_num + 100, 1_000)}
           else
             {0, 1_000_000}
@@ -234,14 +283,15 @@ defmodule Model.SyncSql do
     ret =
       query!(
         """
-        WITH RECURSIVE parents_of(n, depth) AS (
-          VALUES(?1, 0)
+        WITH RECURSIVE parents_of(n, num, depth) AS (
+          VALUES(?1, ?4, 0)
           UNION ALL
-          SELECT b.parent_hash, p.depth + 1
+          SELECT b.parent_hash, b.number, p.depth + 1
           FROM blocks b
           INNER JOIN parents_of p ON b.hash = p.n
           WHERE b.parent_hash IS NOT NULL
             AND b.number >= ?2
+            AND b.number < p.num
             AND p.depth < ?3
         )
         SELECT b.hash AS hash
@@ -249,7 +299,7 @@ defmodule Model.SyncSql do
         INNER JOIN blocks b ON b.hash = p.n
         ORDER BY b.number ASC
         """,
-        [Chain.Block.hash(peak), min_num, max_depth]
+        [Chain.Block.hash(peak), min_num, max_depth, peak_num + 1]
       )
 
     {:reply, ret, state}
@@ -268,13 +318,22 @@ defmodule Model.SyncSql do
     end
 
     {deleted, queue} = purge_invalid_blocks_from_db_and_queue(queue)
-    {:reply, deleted, %SyncSql{state | queue: queue}}
+
+    {:reply, deleted,
+     %SyncSql{state | queue: queue, cache: %{}, cache_order: :queue.new(), cache_size: 0}}
   end
 
   defp search_parent(%SyncSql{} = state, oblock, block) do
     hash = Chain.Block.hash(block)
 
     case Map.get(state.cache, hash) do
+      cached when cached != nil ->
+        if Chain.Block.hash(cached) != hash do
+          search_parent(state, oblock, cached)
+        else
+          {cached, state}
+        end
+
       nil ->
         parent_search_depth =
           @parent_search_depth + rem(Chain.Block.number(block), @parent_search_depth)
@@ -302,9 +361,6 @@ defmodule Model.SyncSql do
               )
             end
         end
-
-      cached ->
-        search_parent(state, oblock, cached)
     end
   end
 
@@ -349,17 +405,24 @@ defmodule Model.SyncSql do
           "SyncSql: search_parent query found ancestor: #{Chain.Block.number(ancestor2)}"
         )
 
+        # Never insert a self-loop (hash => block with the same hash) into state.cache.
         state =
-          if rem(Chain.Block.number(ancestor2), 1000) == 0 do
+          if depth > 0 and Chain.Block.hash(ancestor2) != hash and
+               rem(Chain.Block.number(ancestor2), 1000) == 0 do
             put_cache(state, hash, ancestor2)
           else
             state
           end
 
-        if depth == parent_search_depth do
-          search_parent(state, oblock, ancestor2)
-        else
-          {ancestor2, state}
+        cond do
+          depth == parent_search_depth ->
+            search_parent(state, oblock, ancestor2)
+
+          ancestor2 != ancestor ->
+            maybe_walk_db_parent(state, oblock, ancestor2, parent_search_depth)
+
+          true ->
+            {ancestor2, state}
         end
     end
   end
@@ -478,16 +541,24 @@ defmodule Model.SyncSql do
         {next_rowid, invalid_hashes, queue} =
           Enum.reduce(rows, {last_rowid, [], queue}, fn
             [rowid: rowid, hash: hash, data: data], {_prev, bad, q} ->
-              block = BertInt.decode!(data)
+              case BertInt.decode!(data) do
+                %Chain.Block{} = block ->
+                  if Chain.Block.miner_signature_valid?(block) do
+                    {rowid, bad, q}
+                  else
+                    Logger.warning(
+                      "SyncSql: purged invalid block (#{Chain.Block.sync_wire_reject_reason(block)})"
+                    )
 
-              if Chain.Block.miner_signature_valid?(block) do
-                {rowid, bad, q}
-              else
-                Logger.warning(
-                  "SyncSql: purged invalid block (#{Chain.Block.sync_wire_reject_reason(block)})"
-                )
+                    {rowid, [hash | bad], Map.delete(q, hash)}
+                  end
 
-                {rowid, [hash | bad], Map.delete(q, hash)}
+                other ->
+                  Logger.warning(
+                    "SyncSql: purged non-block sync row (hash=#{Base16.encode(hash, false)}, got=#{inspect(other)})"
+                  )
+
+                  {rowid, [hash | bad], Map.delete(q, hash)}
               end
           end)
 

@@ -198,4 +198,213 @@ defmodule SyncSqlTest do
     assert cnt == 1
     assert SyncSql.purge_blocks_without_miner_signature() == 1
   end
+
+  test "F1: search_parent does not create a self-loop cache entry at block number divisible by 1000" do
+    b1000 =
+      make_block(1000, :crypto.hash(:sha256, "loop_1000"), :crypto.hash(:sha256, "loop_999"))
+
+    b1001 = make_block(1001, :crypto.hash(:sha256, "loop_1001"), Block.hash(b1000))
+
+    # Insert and flush block 1000 (parent 999 missing)
+    SyncSql.search_parent(b1000)
+    assert length(SyncSql.resolve(%{oldest: b1000, peak: b1000}) |> Enum.to_list()) == 1
+
+    # Query child 1001 whose parent is flushed block 1000 (depth 0 hit at number 1000)
+    assert Block.hash(SyncSql.search_parent(b1001)) == Block.hash(b1000)
+
+    # Re-querying block 1000 must return promptly instead of infinitely recursing
+    task = Task.async(fn -> SyncSql.search_parent(b1000) end)
+    assert {:ok, res} = Task.yield(task, 1_000) || (Task.shutdown(task, :brutal_kill) && :timeout)
+    assert Block.hash(res) == Block.hash(b1000)
+  end
+
+  test "F3: resolve terminates without cycle amplification on forged parent_hash cycles" do
+    ha = :crypto.hash(:sha256, "cycle_a")
+    hb = :crypto.hash(:sha256, "cycle_b")
+    a = make_block(1000, ha, hb)
+    b = make_block(1000, hb, ha)
+
+    Sql.with_transaction(SyncSql, fn db ->
+      Enum.each([a, b], fn blk ->
+        Sql.query!(
+          db,
+          "INSERT OR IGNORE INTO blocks (hash, parent_hash, number, data) VALUES(?1, ?2, ?3, ?4)",
+          bind: [
+            Block.hash(blk),
+            Block.parent_hash(blk),
+            Block.number(blk),
+            BertInt.encode_zstd!(blk, 1)
+          ]
+        )
+      end)
+    end)
+
+    resolved = SyncSql.resolve(%{oldest: b, peak: a}) |> Enum.to_list()
+    assert length(resolved) == 2
+    assert Enum.sort(Enum.map(resolved, &Block.hash/1)) == Enum.sort([ha, hb])
+  end
+
+  test "F4: worker_flush handles duplicate hashes inside a single batch and against existing rows" do
+    {asc, _desc} = make_chain(3, 4000)
+    [b1, b2, _b3] = asc
+
+    # Persist b1 first
+    SyncSql.search_parent(b1)
+    assert length(SyncSql.resolve(%{oldest: b1, peak: b1}) |> Enum.to_list()) == 1
+
+    # Send duplicate b1 + duplicate b2 directly to the worker and flush
+    %{worker: worker} = :sys.get_state(SyncSql)
+    send(worker, {:insert_block, b1})
+    send(worker, {:insert_block, b2})
+    send(worker, {:insert_block, b2})
+    send(worker, {:flush, self()})
+    assert_receive :flush_done, 5_000
+
+    assert Process.alive?(Process.whereis(SyncSql))
+    [[count: cnt]] = Sql.query!(SyncSql, "SELECT COUNT(*) AS count FROM blocks", [])
+    assert cnt == 2
+  end
+
+  test "F4: clean_before loops cleanly across multiple 10k-row batches" do
+    Sql.with_transaction(SyncSql, fn db ->
+      1..10_050
+      |> Enum.chunk_every(500)
+      |> Enum.each(fn chunk ->
+        {placeholders, params} =
+          chunk
+          |> Enum.with_index()
+          |> Enum.map_reduce([], fn {i, idx}, acc ->
+            base = idx * 4
+            h = :crypto.hash(:sha256, "cb_#{i}")
+            p = :crypto.hash(:sha256, "cb_#{i - 1}")
+            {"(?#{base + 1}, ?#{base + 2}, ?#{base + 3}, ?#{base + 4})", [<<>>, i, p, h | acc]}
+          end)
+
+        Sql.query!(
+          db,
+          "INSERT OR IGNORE INTO blocks (hash, parent_hash, number, data) VALUES " <>
+            Enum.join(placeholders, ","),
+          bind: Enum.reverse(params)
+        )
+      end)
+    end)
+
+    assert :ok = SyncSql.clean_before(10_045)
+    remaining = Sql.query!(SyncSql, "SELECT number FROM blocks ORDER BY number ASC", [])
+    assert Enum.map(remaining, fn [number: n] -> n end) == Enum.to_list(10_045..10_050)
+  end
+
+  test "F4: search_parent cache hits at multiples of 1000 and evicts FIFO past 4096 entries" do
+    state = :sys.get_state(SyncSql)
+    assert map_size(state.cache) == 0
+
+    b1000 = make_block(1000, :crypto.hash(:sha256, "c_1000"), :crypto.hash(:sha256, "c_999"))
+    b1001 = make_block(1001, :crypto.hash(:sha256, "c_1001"), Block.hash(b1000))
+    SyncSql.search_parent(b1000)
+    SyncSql.search_parent(b1001)
+    assert length(SyncSql.resolve(%{oldest: b1000, peak: b1001}) |> Enum.to_list()) == 2
+
+    # Looking up b1001 in DB (depth=1 to b1000) caches H_1001 => B_1000
+    assert Block.hash(SyncSql.search_parent(b1001)) == Block.hash(b1000)
+    st_after = :sys.get_state(SyncSql)
+    assert Map.has_key?(st_after.cache, Block.hash(b1001))
+
+    # Exercise real put_cache/3 FIFO eviction past @max_cache_size (4096)
+    base_num = 2_000_000
+
+    base_parent =
+      make_block(base_num, :crypto.hash(:sha256, "ev_base"), :crypto.hash(:sha256, "ev_root"))
+
+    children =
+      for i <- 1..4_097 do
+        make_block(base_num + 1, :crypto.hash(:sha256, "ev_child_#{i}"), Block.hash(base_parent))
+      end
+
+    Sql.with_transaction(SyncSql, fn db ->
+      [base_parent | children]
+      |> Enum.chunk_every(500)
+      |> Enum.each(fn chunk ->
+        {placeholders, params} =
+          chunk
+          |> Enum.with_index()
+          |> Enum.map_reduce([], fn {blk, idx}, acc ->
+            base = idx * 4
+
+            {"(?#{base + 1}, ?#{base + 2}, ?#{base + 3}, ?#{base + 4})",
+             [
+               BertInt.encode_zstd!(blk, 1),
+               Block.number(blk),
+               Block.parent_hash(blk),
+               Block.hash(blk)
+               | acc
+             ]}
+          end)
+
+        Sql.query!(
+          db,
+          "INSERT OR IGNORE INTO blocks (hash, parent_hash, number, data) VALUES " <>
+            Enum.join(placeholders, ","),
+          bind: Enum.reverse(params)
+        )
+      end)
+    end)
+
+    Enum.each(children, &SyncSql.search_parent/1)
+    st_evict = :sys.get_state(SyncSql)
+    assert map_size(st_evict.cache) == 4_096
+    assert st_evict.cache_size == 4_096
+    refute Map.has_key?(st_evict.cache, Block.hash(b1001))
+    assert Map.has_key?(st_evict.cache, Block.hash(List.last(children)))
+
+    # clean_before clears cache via cast
+    assert :ok = SyncSql.clean_before(999_999_999)
+    assert map_size(:sys.get_state(SyncSql).cache) == 0
+  end
+
+  test "F5: walk_db_ancestor bridges through queued block to flushed SQLite ancestor" do
+    b1 = make_block(601, :crypto.hash(:sha256, "br_1"), :crypto.hash(:sha256, "br_0"))
+    b2 = make_block(602, :crypto.hash(:sha256, "br_2"), Block.hash(b1))
+    b3 = make_block(603, :crypto.hash(:sha256, "br_3"), Block.hash(b2))
+
+    # Persist b1 and b3 directly in SQLite (with b2 missing from DB)
+    Sql.with_transaction(SyncSql, fn db ->
+      Enum.each([b1, b3], fn blk ->
+        Sql.query!(
+          db,
+          "INSERT OR IGNORE INTO blocks (hash, parent_hash, number, data) VALUES(?1, ?2, ?3, ?4)",
+          bind: [
+            Block.hash(blk),
+            Block.parent_hash(blk),
+            Block.number(blk),
+            BertInt.encode_zstd!(blk, 1)
+          ]
+        )
+      end)
+    end)
+
+    # Put bridging b2 only in state.queue
+    :sys.replace_state(SyncSql, fn st -> %{st | queue: Map.put(st.queue, Block.hash(b2), b2)} end)
+
+    assert Block.hash(SyncSql.search_parent(b3)) == Block.hash(b1)
+    :sys.replace_state(SyncSql, fn st -> %{st | queue: Map.delete(st.queue, Block.hash(b2))} end)
+  end
+
+  test "F6: purge_blocks_without_miner_signature safely drops non-Block rows and clears cache" do
+    bad_hash = :crypto.hash(:sha256, "non_block_row")
+
+    Sql.query!(
+      SyncSql,
+      "INSERT OR IGNORE INTO blocks (hash, parent_hash, number, data) VALUES(?1, ?2, ?3, ?4)",
+      bind: [
+        bad_hash,
+        :crypto.hash(:sha256, "nbp"),
+        7777,
+        BertInt.encode_zstd!({:not_a_block}, 1)
+      ]
+    )
+
+    assert SyncSql.purge_blocks_without_miner_signature() == 1
+    assert Process.alive?(Process.whereis(SyncSql))
+    assert map_size(:sys.get_state(SyncSql).cache) == 0
+  end
 end
