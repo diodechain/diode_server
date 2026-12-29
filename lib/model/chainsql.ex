@@ -31,6 +31,7 @@ defmodule Model.ChainSql do
     end
 
     def submit_block_number(block_ref) do
+      Process.whereis(__MODULE__) || raise "Writer not started"
       [hash, number] = BlockProcess.fetch(block_ref, [:hash, :number])
       Ets.put(__MODULE__, {:num, number}, hash)
       cast({:submit, {:num, block_ref}})
@@ -97,11 +98,12 @@ defmodule Model.ChainSql do
 
     @impl true
     def init(state = %Writer{}) do
-      # ensuring after a writer crash that all pending blocks are still
-      # written
+      # After a Writer crash, drop orphaned {:num, _} pending-number entries (which
+      # cannot be replayed without their block_ref and would otherwise deadlock
+      # wait_for_done/0 and serve stale hashes forever) and re-queue pending blocks.
       for key <- Ets.keys(__MODULE__) do
         case key do
-          {:num, _number} -> :ok
+          {:num, _number} -> Ets.remove(__MODULE__, key)
           hash -> GenServer.cast(self(), {:submit, {:hash, hash}})
         end
       end

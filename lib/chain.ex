@@ -395,9 +395,7 @@ defmodule Chain do
 
             # Recursively makes a new branch normative
             ChainSql.put_peak(block_hash)
-            # Clear stale branch entries before refilling the new canonical hot window.
-            :ets.delete_all_objects(__MODULE__)
-            ets_refetch(block_hash, number, max(0, number - cache_size() + 1))
+            ets_apply_reorg(block_hash, number, state.peak_num)
           end
 
           state = %{state | peak_hash: block_hash, peak_num: number}
@@ -670,6 +668,40 @@ defmodule Chain do
             end
         end)
     end)
+  end
+
+  defp ets_apply_reorg(new_hash, new_num, old_peak_num) do
+    min_num = max(0, new_num - cache_size() + 1)
+
+    cond do
+      old_peak_num < min_num ->
+        # Disjoint hot window: wipe all stale branch entries and refill only the new window.
+        :ets.delete_all_objects(__MODULE__)
+        ets_refetch(new_hash, new_num, min_num)
+
+      old_peak_num - new_num > cache_size() ->
+        # Much shorter winning fork: full clear is cheaper than sweeping a huge tail.
+        :ets.delete_all_objects(__MODULE__)
+        ets_refetch(new_hash, new_num, min_num)
+
+      true ->
+        # Shallow reorg: delete any heights strictly above new_num, then walk back only
+        # until meeting the common ancestor already present in Chain ETS.
+        if new_num < old_peak_num do
+          for h <- (new_num + 1)..old_peak_num do
+            case _lookup(h) do
+              [{^h, old_hash}] ->
+                :ets.delete(__MODULE__, h)
+                :ets.delete(__MODULE__, old_hash)
+
+              [] ->
+                :ok
+            end
+          end
+        end
+
+        ets_refetch(new_hash, new_num, min_num)
+    end
   end
 
   # Just fetching blocks of a newly adopted chain branch within the hot window
