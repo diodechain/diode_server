@@ -76,10 +76,6 @@ defmodule Chain.Block do
     end
   end
 
-  def account_storage_root_hash(%Block{} = block, account_id) do
-    Chain.State.storage_root_hash(state(block), account_id)
-  end
-
   def account_storage_root_hashes(%Block{} = block, account_id) do
     Chain.State.storage_root_hashes(state(block), account_id)
   end
@@ -914,12 +910,14 @@ defmodule Chain.Block do
   end
 
   @doc """
-  True when a wire/export block header carries a miner signature that can be recovered.
-  Used to reject sync payloads before they are stored in SyncSql.
+  True when a wire/export block header carries a non-zero 65-byte compact miner
+  signature that cryptographically recovers to a public key via
+  `Secp256k1.recover/3` against `Chain.Header.encode_egg/1`.
+  Used to reject malformed/unrecoverable sync payloads before they are stored in SyncSql.
   """
   @spec miner_signature_valid?(t()) :: boolean()
-  def miner_signature_valid?(%Block{header: %Header{miner_signature: sig}}) do
-    miner_signature_usable?(sig)
+  def miner_signature_valid?(%Block{header: %Header{miner_signature: sig} = header}) do
+    miner_signature_usable?(sig, header)
   end
 
   @spec sync_wire_reject_reason(t()) :: String.t()
@@ -934,18 +932,29 @@ defmodule Chain.Block do
     end
   end
 
-  defp miner_signature_usable?(nil), do: false
-  defp miner_signature_usable?(<<>>), do: false
+  defp miner_signature_usable?(nil, _header), do: false
+  defp miner_signature_usable?(<<>>, _header), do: false
 
-  defp miner_signature_usable?(bin) when is_binary(bin) do
-    :binary.decode_unsigned(bin) != 0
+  defp miner_signature_usable?(<<recid, _::binary-size(64)>> = bin, %Header{} = header)
+       when recid in 0..3 do
+    if :binary.decode_unsigned(bin) != 0 do
+      match?({:ok, _}, Secp256k1.recover(bin, Header.encode_egg(header)))
+    else
+      false
+    end
+  rescue
+    _ -> false
   end
 
+  defp miner_signature_usable?(_other, _header), do: false
+
+  @dialyzer {:nowarn_function, miner_signature_hex: 1}
   defp miner_signature_hex(%Block{header: %Header{miner_signature: sig}}) do
     case sig do
       nil -> "nil"
       <<>> -> "empty"
       bin when is_binary(bin) -> Base16.encode(bin, false)
+      other -> inspect(other)
     end
   end
 

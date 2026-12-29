@@ -17,6 +17,13 @@ defmodule CMerkleTree do
   def nif_stats, do: nif_stats_raw()
   defp nif_stats_raw, do: error()
 
+  @doc """
+  Ask glibc to release free heap pages back to the OS (dirty CPU NIF).
+  Returns 1 if memory was released, 0 otherwise.
+  """
+  def malloc_trim, do: malloc_trim_raw()
+  defp malloc_trim_raw, do: error()
+
   def account_map_new(), do: error()
   def account_map_clone(_map), do: error()
   def account_map_root_hash(_map), do: error()
