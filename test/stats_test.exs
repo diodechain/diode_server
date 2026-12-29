@@ -40,23 +40,39 @@ defmodule StatsTest do
   test "tc/2 and tc!/2 skip instrumentation for 0, negative, missing, and non-integer values", %{
     stats: pid
   } do
+    # Seed :batch == 0 as if a prior enabled tick just ran, ensuring disabled :tick neither
+    # crashes nor poisons :batch.
+    :sys.replace_state(pid, fn state ->
+      Process.put(:batch, 0)
+      state
+    end)
+
     for disabled <- [0, -1, false, nil, :missing] do
-      if disabled == :missing do
-        :persistent_term.erase({Stats, :show})
-      else
-        :persistent_term.put({Stats, :show}, disabled)
-      end
+      try do
+        if disabled == :missing do
+          :persistent_term.erase({Stats, :show})
+        else
+          :persistent_term.put({Stats, :show}, disabled)
+        end
 
-      assert Stats.tc(:noop, fn ->
-               assert Process.get(Stats) == nil
-               :result
-             end) == :result
-
-      assert {0, :result} =
-               Stats.tc!(:noop, fn ->
+        assert Stats.tc(:noop, fn ->
                  assert Process.get(Stats) == nil
                  :result
-               end)
+               end) == :result
+
+        assert {0, :result} =
+                 Stats.tc!(:noop, fn ->
+                   assert Process.get(Stats) == nil
+                   :result
+                 end)
+
+        send(pid, :tick)
+        state = :sys.get_state(pid)
+        assert Process.alive?(pid)
+        assert state.counters == %{}
+      after
+        :persistent_term.put({Stats, :show}, 0)
+      end
     end
 
     Process.sleep(20)
