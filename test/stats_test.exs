@@ -16,13 +16,48 @@ defmodule StatsTest do
           pid
       end
 
+    prev_show = :persistent_term.get({Stats, :show}, :__missing__)
     :persistent_term.put({Stats, :show}, 0)
+    :sys.replace_state(pid, fn state -> %{state | counters: %{}, done_counters: %{}} end)
+    Process.delete(Stats)
+
+    on_exit(fn ->
+      case prev_show do
+        :__missing__ -> :persistent_term.erase({Stats, :show})
+        val -> :persistent_term.put({Stats, :show}, val)
+      end
+
+      if Process.alive?(pid) do
+        :sys.replace_state(pid, fn state -> %{state | counters: %{}, done_counters: %{}} end)
+      end
+
+      Process.delete(Stats)
+    end)
+
     {:ok, stats: pid}
   end
 
-  test "tc/2 and tc!/2 skip instrumentation when printing is disabled (0)", %{stats: pid} do
-    assert Stats.tc(:noop, fn -> :result end) == :result
-    assert {0, :result} = Stats.tc!(:noop, fn -> :result end)
+  test "tc/2 and tc!/2 skip instrumentation for 0, negative, missing, and non-integer values", %{
+    stats: pid
+  } do
+    for disabled <- [0, -1, false, nil, :missing] do
+      if disabled == :missing do
+        :persistent_term.erase({Stats, :show})
+      else
+        :persistent_term.put({Stats, :show}, disabled)
+      end
+
+      assert Stats.tc(:noop, fn ->
+               assert Process.get(Stats) == nil
+               :result
+             end) == :result
+
+      assert {0, :result} =
+               Stats.tc!(:noop, fn ->
+                 assert Process.get(Stats) == nil
+                 :result
+               end)
+    end
 
     Process.sleep(20)
     state = :sys.get_state(pid)
@@ -31,7 +66,10 @@ defmodule StatsTest do
     assert Process.get(Stats) == nil
   end
 
-  test "tc/2 and tc!/2 record metrics and restore process dict when enabled", %{stats: pid} do
+  test "tc/2 and tc!/2 record metrics and restore process dict on return and nested exceptions",
+       %{
+         stats: pid
+       } do
     Stats.toggle_print(1)
     Process.sleep(20)
     assert :persistent_term.get({Stats, :show}) == 1
@@ -39,6 +77,17 @@ defmodule StatsTest do
     assert Stats.tc(:outer, fn ->
              assert {time, :inner_ok} = Stats.tc!(:inner, fn -> :inner_ok end)
              assert is_integer(time) and time >= 0
+
+             # Exception inside nested tc/2 restores parent prefix ("/outer")
+             assert_raise RuntimeError, "inner boom", fn ->
+               Stats.tc(:failing_inner, fn ->
+                 assert Process.get(Stats) == "/outer/failing_inner"
+                 raise "inner boom"
+               end)
+             end
+
+             assert Process.get(Stats) == "/outer"
+             assert Stats.tc(:sibling, fn -> :sibling_ok end) == :sibling_ok
              :outer_ok
            end) == :outer_ok
 
@@ -46,11 +95,16 @@ defmodule StatsTest do
     state = :sys.get_state(pid)
     assert state.counters["/outer_cnt"] == 1
     assert state.counters["/outer/inner_cnt"] == 1
+    assert state.counters["/outer/failing_inner_cnt"] == nil
+    assert state.counters["/outer/sibling_cnt"] == 1
     assert Process.get(Stats) == nil
 
-    # Exception inside tc/2 still restores process dict
+    # Exception inside top-level tc/2 deletes process dict key (parent == nil)
     assert_raise RuntimeError, "boom", fn ->
-      Stats.tc(:failing, fn -> raise "boom" end)
+      Stats.tc(:failing, fn ->
+        assert Process.get(Stats) == "/failing"
+        raise "boom"
+      end)
     end
 
     assert Process.get(Stats) == nil
