@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstdio>
 #include <iostream>
+#include <map>
 #include <thread>
 
 int test0() {
@@ -226,6 +227,180 @@ int test_difference_stress() {
         }
     }
     std::cout << "difference_stress ok (30 rounds)" << std::endl;
+    return 0;
+}
+
+static int verify_diff_visit_exact(const char *label, Tree &a, Tree &b) {
+    std::map<bin_t, uint256_t> map_a;
+    std::map<bin_t, uint256_t> map_b;
+    a.each([&](pair_t &p) { map_a[p.key] = p.value; });
+    b.each([&](pair_t &p) { map_b[p.key] = p.value; });
+
+    using SideVal = std::pair<bool, uint256_t>;
+    std::map<bin_t, std::pair<SideVal, SideVal>> expected;
+    for (auto &kv : map_a) {
+        auto it = map_b.find(kv.first);
+        if (it == map_b.end()) {
+            expected[kv.first] = {{true, kv.second}, {false, uint256_t()}};
+        } else if (it->second != kv.second) {
+            expected[kv.first] = {{true, kv.second}, {true, it->second}};
+        }
+    }
+    for (auto &kv : map_b) {
+        if (map_a.find(kv.first) == map_a.end()) {
+            expected[kv.first] = {{false, uint256_t()}, {true, kv.second}};
+        }
+    }
+
+    std::map<bin_t, std::pair<SideVal, SideVal>> actual;
+    int duplicates = 0;
+    a.diff_visit(b, [&](const pair_t *pa, const pair_t *pb) {
+        const pair_t *kp = pa ? pa : pb;
+        if (!actual.emplace(kp->key, std::make_pair(
+                pa ? SideVal{true, pa->value} : SideVal{false, uint256_t()},
+                pb ? SideVal{true, pb->value} : SideVal{false, uint256_t()})).second) {
+            duplicates++;
+        }
+    });
+
+    if (duplicates != 0) {
+        std::cout << "diff_visit_exact[" << label << "]: " << duplicates << " duplicate callbacks" << std::endl;
+        return 1;
+    }
+    if (actual != expected) {
+        std::cout << "diff_visit_exact[" << label << "]: actual size " << actual.size()
+                  << " != expected size " << expected.size() << std::endl;
+        return 1;
+    }
+
+    // Also verify one-way Tree::difference contract: only keys in `a` differing from `b`.
+    Tree one_way;
+    a.difference(b, one_way);
+    std::map<bin_t, uint256_t> ow_actual;
+    one_way.each([&](pair_t &p) { ow_actual[p.key] = p.value; });
+    std::map<bin_t, uint256_t> ow_expected;
+    for (auto &kv : expected) {
+        if (kv.second.first.first) {
+            ow_expected[kv.first] = kv.second.first.second;
+        }
+    }
+    if (ow_actual != ow_expected) {
+        std::cout << "diff_one_way[" << label << "]: actual size " << ow_actual.size()
+                  << " != expected size " << ow_expected.size() << std::endl;
+        return 1;
+    }
+    return 0;
+}
+
+int test_diff_visit_exact() {
+    auto keys = test_data(200, "dve_!%d!");
+    auto vals = test_data(200, "dvv_!%d!");
+
+    // 1. Cross-pool clean trees (both root_hash()ed) with shared subtrees, edit+revert, and delete-collapse.
+    {
+        Tree a;
+        Tree b;
+        for (int i = 0; i < 120; i++) {
+            auto bk = bin_t(keys[i].data(), keys[i].data() + 32);
+            a.insert_item(bk, keys[i]);
+            b.insert_item(bk, keys[i]);
+        }
+        // Edit and revert a key in b so subtree stays clean after root_hash
+        {
+            auto bk = bin_t(keys[5].data(), keys[5].data() + 32);
+            b.insert_item(bk, vals[5]);
+            b.insert_item(bk, keys[5]);
+        }
+        // Real modifications and adds/deletes
+        {
+            auto bk10 = bin_t(keys[10].data(), keys[10].data() + 32);
+            b.insert_item(bk10, vals[10]);
+            auto bk20 = bin_t(keys[20].data(), keys[20].data() + 32);
+            b.delete_item(bk20);
+            auto bk150 = bin_t(keys[150].data(), keys[150].data() + 32);
+            b.insert_item(bk150, vals[150]);
+        }
+        (void)a.root_hash();
+        (void)b.root_hash();
+        if (verify_diff_visit_exact("cross_pool_clean", a, b)) return 1;
+        if (verify_diff_visit_exact("cross_pool_clean_rev", b, a)) return 1;
+    }
+
+    // 2. Delete-collapse from >16 down to <=16 keys vs clean tree.
+    {
+        Tree a;
+        Tree b;
+        for (int i = 0; i < 32; i++) {
+            auto bk = bin_t(keys[i].data(), keys[i].data() + 32);
+            a.insert_item(bk, keys[i]);
+        }
+        for (int i = 0; i < 12; i++) {
+            auto bk = bin_t(keys[i].data(), keys[i].data() + 32);
+            b.insert_item(bk, i == 3 ? vals[3] : keys[i]);
+        }
+        for (int i = 12; i < 32; i++) {
+            auto bk = bin_t(keys[i].data(), keys[i].data() + 32);
+            a.delete_item(bk);
+        }
+        (void)a.root_hash();
+        (void)b.root_hash();
+        if (verify_diff_visit_exact("delete_collapse_clean", a, b)) return 1;
+        if (verify_diff_visit_exact("delete_collapse_clean_rev", b, a)) return 1;
+    }
+
+    // 3. Same-pool COW forks with partial mutations and reverts.
+    {
+        Tree base;
+        for (int i = 0; i < 128; i++) {
+            auto bk = bin_t(keys[i].data(), keys[i].data() + 32);
+            base.insert_item(bk, keys[i]);
+        }
+        (void)base.root_hash();
+        Tree fork(base);
+        {
+            auto bk1 = bin_t(keys[1].data(), keys[1].data() + 32);
+            fork.insert_item(bk1, vals[1]);
+            fork.insert_item(bk1, keys[1]); // revert
+            auto bk7 = bin_t(keys[7].data(), keys[7].data() + 32);
+            fork.insert_item(bk7, vals[7]);
+            auto bk9 = bin_t(keys[9].data(), keys[9].data() + 32);
+            fork.delete_item(bk9);
+            auto bk180 = bin_t(keys[180].data(), keys[180].data() + 32);
+            fork.insert_item(bk180, vals[180]);
+        }
+        if (verify_diff_visit_exact("cow_fork_dirty", base, fork)) return 1;
+        (void)fork.root_hash();
+        if (verify_diff_visit_exact("cow_fork_clean", base, fork)) return 1;
+        if (verify_diff_visit_exact("cow_fork_clean_rev", fork, base)) return 1;
+    }
+
+    // 4. Mixed leaf (<=16) vs internal (>16) and internal vs leaf.
+    {
+        Tree small;
+        Tree big;
+        for (int i = 0; i < 10; i++) {
+            auto bk = bin_t(keys[i].data(), keys[i].data() + 32);
+            small.insert_item(bk, keys[i]);
+        }
+        // Small-only keys (not in big)
+        for (int i = 180; i < 183; i++) {
+            auto bk = bin_t(keys[i].data(), keys[i].data() + 32);
+            small.insert_item(bk, vals[i]);
+        }
+        for (int i = 0; i < 64; i++) {
+            auto bk = bin_t(keys[i].data(), keys[i].data() + 32);
+            uint256_t v = (i == 2 || i == 5) ? vals[i] : keys[i];
+            big.insert_item(bk, v);
+        }
+        if (verify_diff_visit_exact("leaf_vs_internal_dirty", small, big)) return 1;
+        if (verify_diff_visit_exact("internal_vs_leaf_dirty", big, small)) return 1;
+        (void)small.root_hash();
+        (void)big.root_hash();
+        if (verify_diff_visit_exact("leaf_vs_internal_clean", small, big)) return 1;
+        if (verify_diff_visit_exact("internal_vs_leaf_clean", big, small)) return 1;
+    }
+
+    std::cout << "diff_visit_exact ok" << std::endl;
     return 0;
 }
 
@@ -521,7 +696,7 @@ int test_preallocator_stripes() {
 
 int main(int argc, char *argv[]) {
     if (argc > 1 && argv[1] == std::string("diffstress")) {
-        return test_difference_stress();
+        return test_diff_visit_exact() || test_difference_stress();
     }
     if (argc > 1 && argv[1] == std::string("security")) {
         return test_security_hardening();
@@ -548,6 +723,7 @@ int main(int argc, char *argv[]) {
     if (test3(1024, "0xcad280c10f8529ad36bce8e3b03a464987c6d4286c21bfcba0a76acd237e9025", 512)) return 1;
     if (test2(1000000, "0x3f7fc2e10181d3936167cf16dbb8efd40f9d8703402c630a95eb1182bd0dcc70")) return 1;
     if (test4(1024)) return 1;
+    if (test_diff_visit_exact()) return 1;
     if (test_preallocator_stripes()) return 1;
     if (test_difference_stress()) return 1;
     if (test_security_hardening()) return 1;

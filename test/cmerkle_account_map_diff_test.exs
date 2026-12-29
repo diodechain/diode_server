@@ -242,5 +242,90 @@ defmodule CMerkleAccountMapDiffTest do
 
       assert State.hash(restored) == State.hash(next)
     end
+
+    test "difference_full storage_diff matches full-scan reference across clean, COW, and mixed trees" do
+      null = <<0::unsigned-size(256)>>
+
+      ref_diff = fn map_a, map_b ->
+        all_keys = MapSet.union(MapSet.new(Map.keys(map_a)), MapSet.new(Map.keys(map_b)))
+
+        all_keys
+        |> Enum.reduce(%{}, fn k, acc ->
+          va = Map.get(map_a, k)
+          vb = Map.get(map_b, k)
+          if va == vb, do: acc, else: Map.put(acc, k, {va, vb})
+        end)
+      end
+
+      assert_storage_diff = fn am_a, am_b, id, expected_map ->
+        full = CAccountMap.difference_full(am_a, am_b)
+
+        case Enum.find(full, fn {addr_k, _, _, _, _, _} -> addr_k == id end) do
+          nil ->
+            assert expected_map == %{}
+
+          {^id, _sa, _sb, storage_diff, _ra, _rb} ->
+            # Ensure zero duplicate keys from diff_visit
+            keys = Enum.map(storage_diff, &elem(&1, 0))
+            assert length(keys) == length(Enum.uniq(keys))
+            assert CAccountMap.decode_storage_diff(storage_diff) == expected_map
+        end
+      end
+
+      id = addr(42)
+
+      # 1. Mixed leaf (<=16) vs internal (>16) with overlap, modification, leaf-only, subtree-only
+      small_map =
+        for i <- 1..10, into: %{} do
+          {slot(i), <<i * 11::unsigned-size(256)>>}
+        end
+        |> Map.put(slot(900), <<900::unsigned-size(256)>>)
+
+      big_map =
+        for i <- 1..64, into: %{} do
+          val = if i in [2, 5], do: i * 999, else: i * 11
+          {slot(i), <<val::unsigned-size(256)>>}
+        end
+
+      am_small =
+        CAccountMap.new()
+        |> CAccountMap.put(id, 1, 100, Map.to_list(small_map), <<1>>)
+
+      am_big =
+        CAccountMap.new()
+        |> CAccountMap.put(id, 1, 100, Map.to_list(big_map), <<1>>)
+
+      # Force clean hash_values on both cross-pool tries
+      _ = CAccountMap.root_hash(am_small)
+      _ = CAccountMap.root_hash(am_big)
+
+      assert_storage_diff.(am_small, am_big, id, ref_diff.(small_map, big_map))
+      assert_storage_diff.(am_big, am_small, id, ref_diff.(big_map, small_map))
+
+      # 2. Same-pool COW fork with edit+revert, modification, insert, and zero-delete
+      am_fork =
+        CAccountMap.clone(am_big)
+        |> CAccountMap.storage_put_map(%{
+          id => %{
+            slot(3) => <<777::unsigned-size(256)>>,
+            slot(4) => null,
+            slot(500) => <<500::unsigned-size(256)>>
+          }
+        })
+        |> CAccountMap.storage_put_map(%{
+          id => %{
+            slot(3) => Map.fetch!(big_map, slot(3))
+          }
+        })
+
+      fork_map =
+        big_map
+        |> Map.delete(slot(4))
+        |> Map.put(slot(500), <<500::unsigned-size(256)>>)
+
+      _ = CAccountMap.root_hash(am_fork)
+      assert_storage_diff.(am_big, am_fork, id, ref_diff.(big_map, fork_map))
+      assert_storage_diff.(am_fork, am_big, id, ref_diff.(fork_map, big_map))
+    end
   end
 end

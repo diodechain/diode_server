@@ -1504,23 +1504,17 @@ static ERL_NIF_TERM build_storage_diff_list(ErlNifEnv *env, DiffAccountSide &sid
 
     SharedStateLock state_lock(s1, s2);
 
-    Tree output;
-    s1->tree.difference(s2->tree, output);
-    s2->tree.difference(s1->tree, output);
-
     ERL_NIF_TERM list = enif_make_list(env, 0);
     size_t i = 0;
-    output.each([&](pair_t &pair) {
+    s1->tree.diff_visit(s2->tree, [&](const pair_t *pair1, const pair_t *pair2) {
         i++;
-        ERL_NIF_TERM key_term = make_binary(env, pair.key.data(), pair.key.size());
-
-        auto pair1 = s1->tree.get_item(pair);
-        auto pair2 = s2->tree.get_item(pair);
-
+        const pair_t *key_pair = pair1 ? pair1 : pair2;
+        ERL_NIF_TERM key_term =
+            make_binary(env, const_cast<uint8_t *>(key_pair->key.data()), key_pair->key.size());
         ERL_NIF_TERM value1_term = pair1 == nullptr ? make_atom(env, "nil") :
-            make_binary(env, pair1->value.data(), 32);
+            make_binary(env, const_cast<uint8_t *>(pair1->value.value), 32);
         ERL_NIF_TERM value2_term = pair2 == nullptr ? make_atom(env, "nil") :
-            make_binary(env, pair2->value.data(), 32);
+            make_binary(env, const_cast<uint8_t *>(pair2->value.value), 32);
         ERL_NIF_TERM values = enif_make_tuple2(env, value1_term, value2_term);
         ERL_NIF_TERM item = enif_make_tuple2(env, key_term, values);
         list = enif_make_list_cell(env, item, list);
@@ -1586,14 +1580,12 @@ account_map_difference_full(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         std::vector<uint160_t> keys;
         {
             SharedStateLock trie_lock(trie_a, trie_b);
-            Tree output;
-            trie_a->tree.difference(trie_b->tree, output);
-            trie_b->tree.difference(trie_a->tree, output);
-            output.each([&](pair_t &pair) {
-                if (pair.key.size() != 20) {
+            trie_a->tree.diff_visit(trie_b->tree, [&](const pair_t *a, const pair_t *b) {
+                const pair_t *p = a ? a : b;
+                if (p->key.size() != 20) {
                     return;
                 }
-                keys.push_back(uint160_t(pair.key.data()));
+                keys.push_back(uint160_t(p->key.data()));
             });
         }
         std::sort(keys.begin(), keys.end());
