@@ -395,6 +395,8 @@ defmodule Chain do
 
             # Recursively makes a new branch normative
             ChainSql.put_peak(block_hash)
+            # Clear stale branch entries before refilling the new canonical hot window.
+            :ets.delete_all_objects(__MODULE__)
             ets_refetch(block_hash, number, max(0, number - cache_size() + 1))
           end
 
@@ -631,8 +633,18 @@ defmodule Chain do
 
   def cache_size() do
     case :persistent_term.get({__MODULE__, :cache_size}, nil) do
-      nil -> Diode.get_env_int("CHAIN_CACHE_SIZE", @default_cache_size)
-      size -> size
+      size when is_integer(size) and size > 0 ->
+        size
+
+      _ ->
+        configured_cache_size()
+    end
+  end
+
+  defp configured_cache_size() do
+    case Diode.get_env_int("CHAIN_CACHE_SIZE", @default_cache_size) do
+      n when is_integer(n) and n > 0 -> n
+      _ -> @default_cache_size
     end
   end
 
@@ -678,8 +690,12 @@ defmodule Chain do
   end
 
   def ets_add_alt(block) do
-    :ets.insert(__MODULE__.Alt, {Block.hash(block), true})
-    maybe_trim_alt_cache()
+    hash = Block.hash(block)
+
+    if not :ets.member(__MODULE__, hash) do
+      maybe_trim_alt_cache()
+      :ets.insert(__MODULE__.Alt, {hash, true})
+    end
   end
 
   defp maybe_trim_alt_cache() do
@@ -697,8 +713,9 @@ defmodule Chain do
         :ok
     end
 
-    :ets.delete(__MODULE__.Alt, hash)
+    # Insert into Chain before deleting from Chain.Alt to avoid a double-miss gap.
     _insert2(hash, number)
+    :ets.delete(__MODULE__.Alt, hash)
     evict = number - cache_size()
 
     if evict >= 0 do
@@ -715,8 +732,14 @@ defmodule Chain do
 
   defp ets_lookup_hash(number) when is_integer(number) do
     case do_ets_lookup(number) do
-      [{^number, block_hash}] -> block_hash
-      [] -> ChainSql.block_hash_by_number(number)
+      [{^number, block_hash}] ->
+        block_hash
+
+      [] ->
+        case ChainSql.Writer.peek_number(number) do
+          nil -> ChainSql.block_hash_by_number(number)
+          hash -> hash
+        end
     end
   end
 
@@ -744,10 +767,7 @@ defmodule Chain do
   end
 
   defp _create(ets_extra) do
-    :persistent_term.put(
-      {__MODULE__, :cache_size},
-      Diode.get_env_int("CHAIN_CACHE_SIZE", @default_cache_size)
-    )
+    :persistent_term.put({__MODULE__, :cache_size}, configured_cache_size())
 
     __MODULE__ =
       :ets.new(__MODULE__, [:named_table, :public, {:read_concurrency, true}] ++ ets_extra)

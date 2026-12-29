@@ -31,6 +31,8 @@ defmodule Model.ChainSql do
     end
 
     def submit_block_number(block_ref) do
+      [hash, number] = BlockProcess.fetch(block_ref, [:hash, :number])
+      Ets.put(__MODULE__, {:num, number}, hash)
       cast({:submit, {:num, block_ref}})
     end
 
@@ -81,6 +83,10 @@ defmodule Model.ChainSql do
       Ets.lookup(__MODULE__, hash)
     end
 
+    def peek_number(number) do
+      Ets.lookup(__MODULE__, {:num, number})
+    end
+
     def wait_for_flush(hash, from \\ "") do
       if peek(hash) != nil do
         Process.sleep(100)
@@ -93,8 +99,11 @@ defmodule Model.ChainSql do
     def init(state = %Writer{}) do
       # ensuring after a writer crash that all pending blocks are still
       # written
-      for hash <- Ets.keys(__MODULE__) do
-        GenServer.cast(self(), {:submit, {:hash, hash}})
+      for key <- Ets.keys(__MODULE__) do
+        case key do
+          {:num, _number} -> :ok
+          hash -> GenServer.cast(self(), {:submit, {:hash, hash}})
+        end
       end
 
       {:ok, db} = Sql.start_database(Db.Default)
@@ -147,7 +156,12 @@ defmodule Model.ChainSql do
     end
 
     defp do_write({db, {:num, block_ref}}) do
+      [hash, number] = BlockProcess.fetch(block_ref, [:hash, :number])
       ChainSql.do_put_block_number(db, block_ref)
+
+      if Ets.lookup(__MODULE__, {:num, number}) == hash do
+        Ets.remove(__MODULE__, {:num, number})
+      end
     end
 
     defp do_write({db, {:hash, hash}}) do
@@ -818,9 +832,14 @@ defmodule Model.ChainSql do
 
   @doc """
   Indexed lookup of a normative block hash by block number (`block_number` index).
+  Uses `Chain.BlockQuickPool` to avoid blocking behind heavy `Db.Default` queries.
   """
   def block_hash_by_number(number) when is_integer(number) do
-    case query!(__MODULE__, "SELECT hash FROM blocks WHERE number = ?1 LIMIT 1", bind: [number]) do
+    case query!(
+           Chain.BlockQuickPool.next_partition(),
+           "SELECT hash FROM blocks WHERE number = ?1 LIMIT 1",
+           bind: [number]
+         ) do
       [[hash: hash]] -> hash
       [] -> nil
     end
@@ -828,10 +847,15 @@ defmodule Model.ChainSql do
 
   @doc """
   Indexed lookup of a block number by hash (PRIMARY KEY).
+  Uses `Chain.BlockQuickPool` to avoid blocking behind heavy `Db.Default` queries.
   Returns `nil` when absent, `true` when stored as an alt block (`number IS NULL`), or the integer number.
   """
   def block_number_by_hash(hash) when is_binary(hash) do
-    case query!(__MODULE__, "SELECT number FROM blocks WHERE hash = ?1 LIMIT 1", bind: [hash]) do
+    case query!(
+           Chain.BlockQuickPool.next_partition(),
+           "SELECT number FROM blocks WHERE hash = ?1 LIMIT 1",
+           bind: [hash]
+         ) do
       [[number: nil]] -> true
       [[number: number]] -> number
       [] -> nil
