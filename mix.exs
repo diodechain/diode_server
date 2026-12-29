@@ -105,7 +105,6 @@ defmodule Diode.Mixfile do
       {:ezstd, "~> 1.2"},
       {:benchee, "~> 1.0", only: :benchmark},
       {:debouncer, "~> 1.0"},
-      {:decimal, "~> 3.2", override: true},
       {:elixir_make, "~> 0.4", runtime: false},
       {:ex_doc, "~> 0.28", only: :dev, runtime: false},
       {:keccakf1600, github: "diodechain/erlang-keccakf1600"},
