@@ -22,15 +22,8 @@ defmodule SecurityCsrcNifTest do
     long_key = :binary.copy(<<0xAB>>, 300)
     val = <<7::256>>
 
-    {map, _root} =
-      CMerkleTree.account_map_uncompact_state(%{
-        addr => %{
-          nonce: 1,
-          balance: 10,
-          storage_root: [{long_key, val}],
-          code: <<>>
-        }
-      })
+    map = CMerkleTree.account_map_new()
+    CMerkleTree.account_map_put(map, addr, 1, 10, [{long_key, val}], <<>>)
 
     proof = CMerkleTree.account_map_proof(map, addr, long_key)
     assert proof_contains_key?(proof, long_key)
