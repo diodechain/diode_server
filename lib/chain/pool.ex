@@ -11,6 +11,7 @@ defmodule Chain.Pool do
             exec_set: :gb_sets.new(),
             unexec_set: :gb_sets.new(),
             expiry_q: :queue.new(),
+            expiry_len: 0,
             next_seq: 0
 
   @type t :: %Chain.Pool{}
@@ -19,6 +20,7 @@ defmodule Chain.Pool do
   @max_per_sender 64
   @max_nonce_gap 64
   @default_ttl_seconds 3_600
+  @min_tx_gas 21_000
 
   def max_pool_size(), do: @max_pool_size
   def max_per_sender(), do: @max_per_sender
@@ -143,6 +145,7 @@ defmodule Chain.Pool do
        %{
          size: map_size(pool.transactions),
          sender_counts: pool.sender_counts,
+         expiry_len: pool.expiry_len,
          exec_size: :gb_sets.size(pool.exec_set),
          unexec_size: :gb_sets.size(pool.unexec_set)
        }, pool}
@@ -155,22 +158,30 @@ defmodule Chain.Pool do
     _ -> nil
   end
 
-  defp classify_tx(tx, from) do
-    if from != nil and Process.whereis(Chain) != nil do
-      try do
-        Chain.with_peak_state(fn peak_state ->
-          acc = Chain.State.ensure_account(peak_state, from)
-          needed = Transaction.value(tx) + Transaction.gas_limit(tx) * Transaction.gas_price(tx)
-          affordable? = acc.balance >= needed
-          executable? = affordable? and Transaction.nonce(tx) == acc.nonce
-          {executable?, affordable?}
-        end)
-      catch
-        _, _ -> {true, true}
-      end
-    else
-      {false, false}
-    end
+  @doc false
+  # Returns `{executable?, affordable?}`. Fails closed (`{false, false}`) whenever the peak
+  # state can't be read, and charges at least the intrinsic tx gas so `gasLimit: 0` can't
+  # spoof affordability.
+  @spec classify_tx(Transaction.t(), binary() | nil, (function() -> any())) ::
+          {boolean(), boolean()}
+  def classify_tx(tx, from, with_state \\ &Chain.with_peak_state/1)
+
+  def classify_tx(_tx, nil, _with_state), do: {false, false}
+
+  def classify_tx(tx, from, with_state) do
+    with_state.(fn peak_state ->
+      acc = Chain.State.ensure_account(peak_state, from)
+
+      needed =
+        Transaction.value(tx) +
+          max(Transaction.gas_limit(tx), @min_tx_gas) * Transaction.gas_price(tx)
+
+      affordable? = acc.balance >= needed
+      executable? = affordable? and Transaction.nonce(tx) == acc.nonce
+      {executable?, affordable?}
+    end)
+  catch
+    _, _ -> {false, false}
   end
 
   defp ttl_seconds() do
@@ -202,6 +213,7 @@ defmodule Chain.Pool do
     meta = Map.put(pool.meta, key, {from, gas_price, seq, now, bucket_entry})
     txs = Map.put(pool.transactions, key, tx)
     expiry_q = :queue.in({now, seq, key}, pool.expiry_q)
+    expiry_len = pool.expiry_len + 1
 
     sender_counts =
       if from != nil do
@@ -218,8 +230,10 @@ defmodule Chain.Pool do
         exec_set: exec_set,
         unexec_set: unexec_set,
         expiry_q: expiry_q,
+        expiry_len: expiry_len,
         next_seq: seq
     }
+    |> prune_expiry_q()
   end
 
   defp drop_keys(pool, keys) do
@@ -257,10 +271,26 @@ defmodule Chain.Pool do
     end)
   end
 
+  # drop_keys/2 leaves stale `expiry_q` entries behind; bound the queue so churn (add/remove
+  # cycles) can't grow it without limit while the oldest entry is still live.
+  defp prune_expiry_q(%{expiry_len: len} = pool) when len > 2 * @max_pool_size do
+    live =
+      :queue.filter(
+        fn {_ts, seq, key} ->
+          match?({_from, _gp, ^seq, _entry_ts, _bucket}, Map.get(pool.meta, key))
+        end,
+        pool.expiry_q
+      )
+
+    %{pool | expiry_q: live, expiry_len: :queue.len(live)}
+  end
+
+  defp prune_expiry_q(pool), do: pool
+
   defp evict_expired(pool, cutoff) do
     case :queue.out(pool.expiry_q) do
       {{:value, {ts, seq, key}}, rest} when ts < cutoff ->
-        pool = %{pool | expiry_q: rest}
+        pool = %{pool | expiry_q: rest, expiry_len: max(pool.expiry_len - 1, 0)}
 
         case Map.get(pool.meta, key) do
           {_from, _gp, ^seq, _entry_ts, _bucket} ->

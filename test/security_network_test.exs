@@ -208,6 +208,7 @@ defmodule SecurityNetworkTest do
             sender_counts: Map.update(acc.sender_counts, from, 1, &(&1 + 1)),
             unexec_set: :gb_sets.add(entry, acc.unexec_set),
             expiry_q: :queue.in({now, seq, key}, acc.expiry_q),
+            expiry_len: acc.expiry_len + 1,
             next_seq: seq
         }
       end)
@@ -233,6 +234,81 @@ defmodule SecurityNetworkTest do
     assert st.size == Chain.Pool.max_pool_size()
     assert st.exec_size == 1
     assert st.unexec_size == Chain.Pool.max_pool_size() - 1
+  end
+
+  test "Chain.Pool.classify_tx charges intrinsic gas, fails closed, and rejects gasLimit 0 spoofing (F1-R3)" do
+    wallet = Wallet.new()
+    priv = Wallet.privkey!(wallet)
+    to = Wallet.address!(Wallet.new())
+
+    mk = fn nonce, gas_limit, gas_price ->
+      %Transaction{
+        chain_id: Diode.chain_id(),
+        nonce: nonce,
+        gasPrice: gas_price,
+        gasLimit: gas_limit,
+        to: to,
+        value: 0,
+        data: <<>>
+      }
+      |> Transaction.sign(priv)
+    end
+
+    from = Transaction.from(mk.(0, 21_000, 0))
+    huge = 1_000_000_000_000_000_000_000_000_000_000
+
+    # Zero balance + gasLimit 0 + astronomical gasPrice must NOT be affordable
+    assert {false, false} == Chain.Pool.classify_tx(mk.(1, 0, huge), from)
+    assert {false, false} == Chain.Pool.classify_tx(mk.(0, 0, huge), from)
+    # Zero-fee nonce-0 tx from an empty account is affordable and executable
+    assert {true, true} == Chain.Pool.classify_tx(mk.(0, 21_000, 0), from)
+    # Zero-fee future-nonce tx is affordable but not executable
+    assert {false, true} == Chain.Pool.classify_tx(mk.(5, 21_000, 0), from)
+
+    # Transient peak-state failures fail closed (never classify as executable/affordable)
+    assert {false, false} ==
+             Chain.Pool.classify_tx(mk.(0, 21_000, 0), from, fn _fun ->
+               raise "peak unavailable"
+             end)
+
+    assert {false, false} ==
+             Chain.Pool.classify_tx(mk.(0, 21_000, 0), from, fn _fun -> exit(:noproc) end)
+
+    assert {false, false} == Chain.Pool.classify_tx(mk.(0, 21_000, 0), nil)
+  end
+
+  test "Chain.Pool bounds expiry_q under add/remove churn (F16)" do
+    to = Wallet.address!(Wallet.new())
+    limit = 2 * Chain.Pool.max_pool_size()
+
+    # Pre-seed a queue full of stale entries (as left behind by drop_keys/2 churn)
+    :sys.replace_state(Chain.Pool, fn state ->
+      stale =
+        Enum.reduce(1..(limit + 10), :queue.new(), fn i, q ->
+          :queue.in({System.os_time(:second), i, <<i::256>>}, q)
+        end)
+
+      %{state | expiry_q: stale, expiry_len: limit + 10}
+    end)
+
+    wallet = Wallet.new()
+
+    tx =
+      %Transaction{
+        chain_id: Diode.chain_id(),
+        nonce: 0,
+        gasPrice: 0,
+        gasLimit: 21_000,
+        to: to,
+        value: 0,
+        data: <<>>
+      }
+      |> Transaction.sign(Wallet.privkey!(wallet))
+
+    assert %Transaction{} = Chain.Pool.add_transaction(tx, false)
+    st = Chain.Pool.debug_state()
+    assert st.size == 1
+    assert st.expiry_len <= 1
   end
 
   test "Chain.Pool.replace_transaction does not double-count sender_counts when new_key exists (F14)" do
