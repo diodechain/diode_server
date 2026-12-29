@@ -32,22 +32,39 @@ defmodule Stats do
   end
 
   def tc(metric, fun) do
-    {_time, ret} = tc!(metric, fun)
-    ret
+    case :persistent_term.get(@key, 0) do
+      n when is_integer(n) and n > 0 ->
+        {_time, ret} = tc_enabled(metric, fun)
+        ret
+
+      _ ->
+        fun.()
+    end
   end
 
   def tc!(metric, fun) do
-    if :persistent_term.get(@key, nil) do
-      parent = Process.get(__MODULE__, "")
-      name = "#{parent}/#{metric}"
-      Process.put(__MODULE__, name)
+    case :persistent_term.get(@key, 0) do
+      n when is_integer(n) and n > 0 -> tc_enabled(metric, fun)
+      _ -> {0, fun.()}
+    end
+  end
+
+  defp tc_enabled(metric, fun) do
+    parent = Process.get(__MODULE__)
+    name = "#{parent || ""}/#{metric}"
+    Process.put(__MODULE__, name)
+
+    try do
       {time, ret} = :timer.tc(fun)
       incr("#{name}_time", time)
       incr("#{name}_cnt")
-      Process.put(__MODULE__, parent)
       {time, ret}
-    else
-      {0, fun.()}
+    after
+      if parent == nil do
+        Process.delete(__MODULE__)
+      else
+        Process.put(__MODULE__, parent)
+      end
     end
   end
 
@@ -76,56 +93,58 @@ defmodule Stats do
   end
 
   def handle_info(:tick, state) do
-    if :persistent_term.get(@key) > 0 do
-      case Process.get(:batch, :persistent_term.get(@key)) do
-        0 ->
-          :io.format(" Stats~n")
+    case :persistent_term.get(@key, 0) do
+      show when is_integer(show) and show > 0 ->
+        case Process.get(:batch, show) do
+          0 ->
+            :io.format(" Stats~n")
 
-          :io.format(
-            "======================================================== MICROS ======= COUNT ===~n"
-          )
+            :io.format(
+              "======================================================== MICROS ======= COUNT ===~n"
+            )
 
-          done_counters =
-            Enum.map(state.done_counters, fn {key, value} -> {"#{key}", value} end)
-            |> Map.new()
+            done_counters =
+              Enum.map(state.done_counters, fn {key, value} -> {"#{key}", value} end)
+              |> Map.new()
 
-          keys =
-            done_counters
-            |> Enum.filter(fn {key, _value} -> String.ends_with?(key, "_cnt") end)
-            |> Enum.map(fn {key, _value} ->
-              key = String.replace_suffix(key, "_cnt", "")
-              cnt = Map.get(done_counters, "#{key}_cnt", 0)
-              time = Map.get(done_counters, "#{key}_time", 0)
-              {key, cnt, time}
-            end)
-            |> Enum.sort(fn {_, _, a}, {_, _, b} -> a > b end)
+            keys =
+              done_counters
+              |> Enum.filter(fn {key, _value} -> String.ends_with?(key, "_cnt") end)
+              |> Enum.map(fn {key, _value} ->
+                key = String.replace_suffix(key, "_cnt", "")
+                cnt = Map.get(done_counters, "#{key}_cnt", 0)
+                time = Map.get(done_counters, "#{key}_time", 0)
+                {key, cnt, time}
+              end)
+              |> Enum.sort(fn {_, _, a}, {_, _, b} -> a > b end)
 
-          for {key, cnt, time} <- keys do
-            len = byte_size(key)
+            for {key, cnt, time} <- keys do
+              len = byte_size(key)
 
-            key =
-              if len > 48 do
-                "..." <> binary_part(key, len - 45, 45)
-              else
-                String.pad_trailing(key, 48)
-              end
+              key =
+                if len > 48 do
+                  "..." <> binary_part(key, len - 45, 45)
+                else
+                  String.pad_trailing(key, 48)
+                end
 
-            :io.format("| ~s: ~14B | ~10B |~n", [key, time, cnt])
-          end
+              :io.format("| ~s: ~14B | ~10B |~n", [key, time, cnt])
+            end
 
-          :io.format(
-            "=================================================================================~n~n"
-          )
+            :io.format(
+              "=================================================================================~n~n"
+            )
 
-          Process.put(:batch, :persistent_term.get(@key))
-          {:noreply, %{state | done_counters: state.counters, counters: %{}}}
+            Process.put(:batch, show)
+            {:noreply, %{state | done_counters: state.counters, counters: %{}}}
 
-        x ->
-          Process.put(:batch, x - 1)
-          {:noreply, state}
-      end
-    else
-      {:noreply, %{state | done_counters: state.counters, counters: %{}}}
+          x ->
+            Process.put(:batch, x - 1)
+            {:noreply, state}
+        end
+
+      _ ->
+        {:noreply, %{state | done_counters: state.counters, counters: %{}}}
     end
   end
 end

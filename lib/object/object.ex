@@ -23,47 +23,6 @@ defmodule Object do
     |> List.to_tuple()
   end
 
-  def decode_rlp_list!([
-        "ticket",
-        server_id,
-        block_num,
-        fleet_contract,
-        total_connections,
-        total_bytes,
-        local_address,
-        device_signature,
-        server_signature
-      ]) do
-    {:ticket, server_id, Rlpx.bin2num(block_num), fleet_contract, Rlpx.bin2num(total_connections),
-     Rlpx.bin2num(total_bytes), local_address, device_signature, server_signature}
-  end
-
-  def decode_rlp_list!(["server", host, edge_port, peer_port, signature]) do
-    {:server, host, Rlpx.bin2num(edge_port), Rlpx.bin2num(peer_port), signature}
-  end
-
-  def decode_rlp_list!(["server", host, edge_port, peer_port, version, extra, signature]) do
-    extra = Enum.map(extra, fn [key, value] -> [key, Rlpx.bin2num(value)] end)
-    {:server, host, Rlpx.bin2num(edge_port), Rlpx.bin2num(peer_port), version, extra, signature}
-  end
-
-  def decode_rlp_list!([
-        "channel",
-        server_id,
-        block_num,
-        fleet_contract,
-        type,
-        name,
-        params,
-        signature
-      ]) do
-    {:channel, server_id, Rlpx.bin2num(block_num), fleet_contract, type, name, params, signature}
-  end
-
-  def decode_rlp_list!(["data", block_num, name, value, signature]) do
-    {:name, Rlpx.bin2num(block_num), name, value, signature}
-  end
-
   def encode!(record) do
     encode_list!(record)
     |> BertExt.encode!()

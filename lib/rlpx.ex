@@ -44,15 +44,6 @@ defmodule Rlpx do
     end
   end
 
-  def int2bin(int) when is_integer(int) do
-    if int < 0 do
-      -(int * 2) + 1
-    else
-      int * 2
-    end
-    |> :binary.encode_unsigned()
-  end
-
   @spec hex2addr(binary()) :: nil | binary()
   def hex2addr("") do
     nil
@@ -69,10 +60,5 @@ defmodule Rlpx do
 
   def bin2addr(bin) when is_binary(bin) do
     bin
-  end
-
-  def list2map(list) do
-    Enum.map(list, fn [key, value] -> {key, value} end)
-    |> Map.new()
   end
 end
