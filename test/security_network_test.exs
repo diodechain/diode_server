@@ -135,12 +135,14 @@ defmodule SecurityNetworkTest do
     refute Enum.any?(Chain.Pool.transactions(), fn tx -> Transaction.hash(tx) == bad_hash end)
   end
 
-  test "Chain.Pool enforces per-sender cap and higher-fee eviction" do
+  test "Chain.Pool enforces per-sender cap" do
     wallet = Wallet.new()
     priv = Wallet.privkey!(wallet)
     to = Wallet.address!(Wallet.new())
 
-    for n <- 0..63 do
+    # Use future nonces (1..64, account nonce is 0) so the auto-mining Chain.Worker can never
+    # execute and remove any of these mid-test; the cap is then deterministic.
+    for n <- 1..64 do
       tx =
         %Transaction{
           chain_id: Diode.chain_id(),
@@ -159,7 +161,7 @@ defmodule SecurityNetworkTest do
     overflow =
       %Transaction{
         chain_id: Diode.chain_id(),
-        nonce: 64,
+        nonce: 65,
         gasPrice: 0,
         gasLimit: 21_000,
         to: to,
