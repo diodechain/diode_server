@@ -7,16 +7,35 @@ defmodule SyncSqlTest do
   alias Chain.{Block, Header}
   alias Model.{Sql, SyncSql}
 
-  defp make_block(num, hash, parent_hash, sig \\ <<1::520>>) do
-    %Block{
-      coinbase: nil,
-      header: %Header{
-        number: num,
-        block_hash: hash,
-        previous_block: parent_hash,
-        miner_signature: sig
-      }
+  # Since #60 miner signatures must be cryptographically recoverable, so fixtures are
+  # signed with a fixed test wallet. `nil` still produces an unsigned (invalid) block.
+  defp signer() do
+    case :persistent_term.get({__MODULE__, :signer}, nil) do
+      nil ->
+        w = Wallet.from_privkey(:crypto.hash(:sha256, "syncsql_test_signer"))
+        :persistent_term.put({__MODULE__, :signer}, w)
+        w
+
+      w ->
+        w
+    end
+  end
+
+  defp make_block(num, hash, parent_hash, sig \\ :signed) do
+    header = %Header{
+      number: num,
+      block_hash: hash,
+      previous_block: parent_hash,
+      miner_signature: nil
     }
+
+    header =
+      case sig do
+        :signed -> Header.sign(header, signer())
+        other -> %{header | miner_signature: other}
+      end
+
+    %Block{coinbase: nil, header: header}
   end
 
   defp make_chain(count, start_num) do
@@ -106,7 +125,7 @@ defmodule SyncSqlTest do
       for i <- 1..520 do
         hash = :crypto.hash(:sha256, "purge_valid_#{i}")
         prev = :crypto.hash(:sha256, "purge_valid_#{i - 1}")
-        make_block(1000 + i, hash, prev, <<1::520>>)
+        make_block(1000 + i, hash, prev)
       end
 
     invalid_blocks =
