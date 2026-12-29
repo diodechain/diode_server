@@ -210,6 +210,11 @@ struct CompactStorage {
     mutable std::mutex root_mtx;
     mutable uint256_t root_hash;
     mutable bool has_root = false;
+    mutable uint8_t roots_blob[32 + 32 * 16] = {0};
+    mutable bool has_roots_blob = false;
+    // Lazily built on first proof request against a frozen compact account so
+    // repeated EdgeV2 getaccountvalues proofs avoid O(K * M) full trie rebuilds.
+    mutable std::shared_ptr<Tree> cached_tree;
 
     CompactStorage() = default;
 
@@ -217,6 +222,9 @@ struct CompactStorage {
         std::lock_guard<std::mutex> lock(other.root_mtx);
         root_hash = other.root_hash;
         has_root = other.has_root;
+        memcpy(roots_blob, other.roots_blob, sizeof(roots_blob));
+        has_roots_blob = other.has_roots_blob;
+        cached_tree = other.cached_tree;
     }
 
     CompactStorage &operator=(const CompactStorage &other) {
@@ -225,6 +233,9 @@ struct CompactStorage {
             slots = other.slots;
             root_hash = other.root_hash;
             has_root = other.has_root;
+            memcpy(roots_blob, other.roots_blob, sizeof(roots_blob));
+            has_roots_blob = other.has_roots_blob;
+            cached_tree = other.cached_tree;
         }
         return *this;
     }
@@ -301,6 +312,8 @@ static void __attribute__((unused)) invalidate_compact_root(AccountEntry &entry)
     ensure_unique_compact(entry);
     std::lock_guard<std::mutex> lock(entry.compact_storage->root_mtx);
     entry.compact_storage->has_root = false;
+    entry.compact_storage->has_roots_blob = false;
+    entry.compact_storage->cached_tree.reset();
 }
 
 static void release_entry_storage(AccountEntry &entry);
@@ -1052,15 +1065,24 @@ static void remove_state_trie_entry(SharedAccountMap *shared, const uint160_t &a
     insert_state_trie_hash(shared, addr, zero);
 }
 
+static void
+fill_tree_roots_blob(Tree &tree, uint8_t buf[32 + 32 * 16], uint256_t *root_out = nullptr)
+{
+    // root_hashes updates the tree once; root_hash then reuses clean hashes.
+    uint256_t *hashes = tree.root_hashes();
+    uint256_t root = tree.root_hash();
+    if (root_out != nullptr) {
+        *root_out = root;
+    }
+    memcpy(buf, root.data(), 32);
+    memcpy(buf + 32, hashes, 32 * 16);
+}
+
 static ERL_NIF_TERM
 make_tree_roots_blob(ErlNifEnv *env, Tree &tree)
 {
     uint8_t buf[32 + 32 * 16];
-    // root_hashes updates the tree once; root_hash then reuses clean hashes.
-    uint256_t *hashes = tree.root_hashes();
-    uint256_t root = tree.root_hash();
-    memcpy(buf, root.data(), 32);
-    memcpy(buf + 32, hashes, 32 * 16);
+    fill_tree_roots_blob(tree, buf);
     return make_binary(env, buf, sizeof(buf));
 }
 
@@ -2415,23 +2437,51 @@ account_map_storage_roots(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         return make_tree_roots_blob(env, empty_storage_tree->shared_state->tree);
     }
     if (entry.compact_storage) {
+        const CompactStorage &cs = *entry.compact_storage;
+        uint8_t buf[32 + 32 * 16];
+        {
+            std::lock_guard<std::mutex> rlock(cs.root_mtx);
+            if (cs.has_roots_blob) {
+                memcpy(buf, cs.roots_blob, sizeof(buf));
+                return make_binary(env, buf, sizeof(buf));
+            }
+            if (cs.cached_tree) {
+                uint256_t root;
+                fill_tree_roots_blob(*cs.cached_tree, buf, &root);
+                if (!cs.has_root) {
+                    cs.root_hash = root;
+                    cs.has_root = true;
+                }
+                memcpy(cs.roots_blob, buf, sizeof(buf));
+                cs.has_roots_blob = true;
+                return make_binary(env, buf, sizeof(buf));
+            }
+        }
+
+        // Build outside root_mtx so concurrent readers do not block on hashing.
         Tree temp;
         size_t i = 0;
-        for (auto &slot : entry.compact_storage->slots) {
+        for (const auto &slot : cs.slots) {
             i++;
             bin_t k = slot.key;
             uint256_t v = slot.value;
             temp.insert_item(k, v);
             nif_loop_progress(env, i);
         }
+        uint256_t root;
+        fill_tree_roots_blob(temp, buf, &root);
         {
-            std::lock_guard<std::mutex> rlock(entry.compact_storage->root_mtx);
-            if (!entry.compact_storage->has_root) {
-                entry.compact_storage->root_hash = temp.root_hash();
-                entry.compact_storage->has_root = true;
+            std::lock_guard<std::mutex> rlock(cs.root_mtx);
+            if (!cs.has_root) {
+                cs.root_hash = root;
+                cs.has_root = true;
+            }
+            if (!cs.has_roots_blob) {
+                memcpy(cs.roots_blob, buf, sizeof(buf));
+                cs.has_roots_blob = true;
             }
         }
-        return make_tree_roots_blob(env, temp);
+        return make_binary(env, buf, sizeof(buf));
     }
 
     Lock tree_lock(empty_storage_tree);
@@ -2459,6 +2509,52 @@ account_map_proof(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 
     ErlNifBinary key_binary;
     if (!enif_inspect_binary(env, argv[2], &key_binary)) return enif_make_badarg(env);
+
+    // Frozen compact account: build & cache a read-only Tree once so repeated
+    // getaccountvalues proofs avoid O(K * M) full trie rebuilds.
+    if (const CompactStorage *cs = compact_storage_for_read(am->shared, addr)) {
+        if (am->shared->frozen) {
+            std::shared_ptr<Tree> tree;
+            {
+                std::lock_guard<std::mutex> rlock(cs->root_mtx);
+                tree = cs->cached_tree;
+            }
+            if (!tree) {
+                auto built = std::make_shared<Tree>();
+                size_t i = 0;
+                for (const auto &slot : cs->slots) {
+                    i++;
+                    bin_t k = slot.key;
+                    uint256_t v = slot.value;
+                    built->insert_item(k, v);
+                    nif_loop_progress(env, i);
+                }
+                uint8_t buf[32 + 32 * 16];
+                uint256_t root;
+                fill_tree_roots_blob(*built, buf, &root);
+                std::lock_guard<std::mutex> rlock(cs->root_mtx);
+                if (!cs->cached_tree) {
+                    cs->cached_tree = std::move(built);
+                }
+                if (!cs->has_root) {
+                    cs->root_hash = root;
+                    cs->has_root = true;
+                }
+                if (!cs->has_roots_blob) {
+                    memcpy(cs->roots_blob, buf, sizeof(buf));
+                    cs->has_roots_blob = true;
+                }
+                tree = cs->cached_tree;
+            }
+            bin_t key(key_binary.data, key_binary.data + key_binary.size);
+            proof_t proof;
+            {
+                std::lock_guard<std::mutex> rlock(cs->root_mtx);
+                proof = tree->get_proofs(key);
+            }
+            return make_proof(env, proof);
+        }
+    }
 
     Tree temp;
     bool use_temp = false;
@@ -3026,7 +3122,7 @@ static ErlNifFunc nif_funcs[] = {
     {"account_map_uncompact_state", 1, account_map_uncompact_state, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"account_map_storage_put_map", 2, account_map_storage_put_map, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"account_map_storage", 3, account_map_storage, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"account_map_storage_roots", 2, account_map_storage_roots, 0},
+    {"account_map_storage_roots", 2, account_map_storage_roots, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"account_map_proof", 2, account_map_proof, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"account_map_proof", 3, account_map_proof, ERL_NIF_DIRTY_JOB_CPU_BOUND},
 };

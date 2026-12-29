@@ -130,6 +130,27 @@ defmodule CMerkleCowAccountsTest do
 
     assert CAccountMap.storage_get_proofs(am, a_big, slot(1_234)) ==
              CAccountMap.storage_get_proofs(ref_am, a_big, slot(1_234))
+
+    # Repeated storage_roots and storage_get_proofs reuse cached roots blob & read-only Tree.
+    expected_roots = CMerkleTree.account_map_storage_roots(ref_am, a_big)
+    assert byte_size(expected_roots) == 544
+    assert CMerkleTree.account_map_storage_roots(am, a_big) == expected_roots
+
+    {roots_us, roots_again} =
+      :timer.tc(fn -> CMerkleTree.account_map_storage_roots(am, a_big) end)
+
+    assert roots_again == expected_roots
+    assert roots_us < 5_000
+
+    {proofs_us, _} =
+      :timer.tc(fn ->
+        for i <- 1..50 do
+          assert CAccountMap.storage_get_proofs(am, a_big, slot(i * 37)) ==
+                   CAccountMap.storage_get_proofs(ref_am, a_big, slot(i * 37))
+        end
+      end)
+
+    assert proofs_us < 200_000
   end
 
   test "account_map_put with :keep preserves compact base storage" do
