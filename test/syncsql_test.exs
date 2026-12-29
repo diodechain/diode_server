@@ -616,4 +616,120 @@ defmodule SyncSqlTest do
 
     assert length(rows) == 2
   end
+
+  test "resolve spills multi-chunk chains (>10k) to temp file, returns ascending order, and cleans up" do
+    start_num = 100
+    count = 10_250
+    genesis = :crypto.hash(:sha256, "spill_genesis")
+
+    {blocks_desc, _} =
+      Enum.reduce(start_num..(start_num + count - 1), {[], genesis}, fn num, {acc, prev} ->
+        hash = :crypto.hash(:sha256, "spill_#{num}")
+        {[make_block(num, hash, prev) | acc], hash}
+      end)
+
+    blocks_asc = Enum.reverse(blocks_desc)
+
+    Sql.with_transaction(SyncSql, fn db ->
+      blocks_desc
+      |> Enum.chunk_every(500)
+      |> Enum.each(fn chunk ->
+        {placeholders, params} =
+          chunk
+          |> Enum.with_index()
+          |> Enum.map_reduce([], fn {blk, idx}, acc ->
+            base = idx * 4
+
+            {"(?#{base + 1}, ?#{base + 2}, ?#{base + 3}, ?#{base + 4})",
+             [
+               BertInt.encode_zstd!(blk, 1),
+               Block.number(blk),
+               Block.parent_hash(blk),
+               Block.hash(blk)
+               | acc
+             ]}
+          end)
+
+        Sql.query!(
+          db,
+          "INSERT OR IGNORE INTO blocks (hash, parent_hash, number, data) VALUES " <>
+            Enum.join(placeholders, ","),
+          bind: Enum.reverse(params)
+        )
+      end)
+    end)
+
+    tmp_before =
+      Path.wildcard(Path.join(System.tmp_dir!(), "diode_sync_resolve_*.bin")) |> MapSet.new()
+
+    oldest = hd(blocks_asc)
+    peak = List.last(blocks_asc)
+
+    # Full stream preserves exact ascending order
+    resolved = SyncSql.resolve(%{oldest: oldest, peak: peak}) |> Enum.to_list()
+    assert length(resolved) == count
+    assert Enum.map(resolved, &Block.number/1) == Enum.to_list(start_num..(start_num + count - 1))
+    assert Enum.map(resolved, &Block.hash/1) == Enum.map(blocks_asc, &Block.hash/1)
+
+    tmp_after_full =
+      Path.wildcard(Path.join(System.tmp_dir!(), "diode_sync_resolve_*.bin")) |> MapSet.new()
+
+    assert tmp_after_full == tmp_before
+
+    # Early halt also removes temp file
+    partial = SyncSql.resolve(%{oldest: oldest, peak: peak}) |> Enum.take(5)
+    assert Enum.map(partial, &Block.number/1) == Enum.to_list(start_num..(start_num + 4))
+
+    tmp_after_partial =
+      Path.wildcard(Path.join(System.tmp_dir!(), "diode_sync_resolve_*.bin")) |> MapSet.new()
+
+    assert tmp_after_partial == tmp_before
+  end
+
+  test "search_parent caches depth-limit jumps even when ancestor number is not divisible by 1000" do
+    # Include a 1-number gap so peak 20_100 walking depth 10_100 lands on 9_999 (rem != 0).
+    nums = Enum.to_list(9_998..20_098) ++ [20_100]
+    genesis = :crypto.hash(:sha256, "gap_genesis")
+
+    {blocks_desc, _} =
+      Enum.reduce(nums, {[], genesis}, fn num, {acc, prev} ->
+        hash = :crypto.hash(:sha256, "gap_#{num}")
+        {[make_block(num, hash, prev) | acc], hash}
+      end)
+
+    peak = hd(blocks_desc)
+
+    Sql.with_transaction(SyncSql, fn db ->
+      blocks_desc
+      |> Enum.chunk_every(500)
+      |> Enum.each(fn chunk ->
+        {placeholders, params} =
+          chunk
+          |> Enum.with_index()
+          |> Enum.map_reduce([], fn {blk, idx}, acc ->
+            base = idx * 4
+
+            {"(?#{base + 1}, ?#{base + 2}, ?#{base + 3}, ?#{base + 4})",
+             [
+               BertInt.encode_zstd!(blk, 1),
+               Block.number(blk),
+               Block.parent_hash(blk),
+               Block.hash(blk)
+               | acc
+             ]}
+          end)
+
+        Sql.query!(
+          db,
+          "INSERT OR IGNORE INTO blocks (hash, parent_hash, number, data) VALUES " <>
+            Enum.join(placeholders, ","),
+          bind: Enum.reverse(params)
+        )
+      end)
+    end)
+
+    assert Block.number(SyncSql.search_parent(peak)) == 9_998
+    st = :sys.get_state(SyncSql)
+    assert Block.number(Map.fetch!(st.cache, Block.hash(peak))) == 9_999
+  end
 end

@@ -12,6 +12,7 @@ defmodule Model.SyncSql do
   @worker_batch_size 500
   @worker_idle_ms 50
   @resolve_fetch_batch_size 200
+  @resolve_chunk_size 10_000
   @clean_batch_size 10_000
   @purge_batch_size 500
   @max_vacuum_pages 100_000
@@ -355,57 +356,14 @@ defmodule Model.SyncSql do
     end
   end
 
-  def handle_call(
-        {:resolve, %{oldest: oldest, peak: peak}},
-        _from,
-        state = %SyncSql{worker: worker}
-      ) do
+  def handle_call(:flush_worker, _from, state = %SyncSql{worker: worker}) do
     send(worker, {:flush, self()})
 
     receive do
       :flush_done -> :ok
     end
 
-    peak_num = Chain.Block.number(peak)
-
-    {min_num, max_depth} =
-      case oldest do
-        %Chain.Block{} = oldest_blk ->
-          oldest_num = Chain.Block.number(oldest_blk)
-
-          if peak_num >= oldest_num do
-            {max(oldest_num - 1, 0), max(peak_num - oldest_num + 100, 1_000)}
-          else
-            {0, 1_000_000}
-          end
-
-        _ ->
-          {0, 1_000_000}
-      end
-
-    ret =
-      query!(
-        """
-        WITH RECURSIVE parents_of(n, num, depth) AS (
-          VALUES(?1, ?4, 0)
-          UNION ALL
-          SELECT b.parent_hash, b.number, p.depth + 1
-          FROM parents_of p
-          CROSS JOIN blocks b ON b.hash = p.n
-          WHERE b.parent_hash IS NOT NULL
-            AND b.number >= ?2
-            AND b.number < p.num
-            AND p.depth < ?3
-        )
-        SELECT b.hash AS hash
-        FROM parents_of p
-        CROSS JOIN blocks b ON b.hash = p.n
-        ORDER BY b.number ASC
-        """,
-        [Chain.Block.hash(peak), min_num, max_depth, peak_num + 1]
-      )
-
-    {:reply, ret, state}
+    {:reply, :ok, state}
   end
 
   def handle_call(:indexes_ready?, _from, %SyncSql{indexes_ready: ready?} = state) do
@@ -535,10 +493,12 @@ defmodule Model.SyncSql do
           )
 
           # Never insert a self-loop or cycle back into a visited hash into state.cache.
+          # Cache depth-limit jumps as well as 1000-block anchors so tip broadcasts do not
+          # re-scan the first 10k-20k rows on every call.
           state =
             if depth > 0 and ancestor2_hash != hash and
                  not Map.has_key?(visited, ancestor2_hash) and
-                 rem(Chain.Block.number(ancestor2), 1000) == 0 do
+                 (depth == parent_search_depth or rem(Chain.Block.number(ancestor2), 1000) == 0) do
               put_cache(state, hash, ancestor2)
             else
               state
@@ -743,14 +703,172 @@ defmodule Model.SyncSql do
     []
   end
 
-  def resolve(blocks) do
-    GenServer.call(__MODULE__, {:resolve, blocks}, :infinity)
-    |> Stream.map(fn [hash: hash] -> hash end)
+  def resolve(%{oldest: oldest, peak: peak}) do
+    GenServer.call(__MODULE__, :flush_worker, :infinity)
+
+    peak_num = Chain.Block.number(peak)
+
+    {min_num, max_depth} =
+      case oldest do
+        %Chain.Block{} = oldest_blk ->
+          oldest_num = Chain.Block.number(oldest_blk)
+
+          if peak_num >= oldest_num do
+            {max(oldest_num - 1, 0), max(peak_num - oldest_num + 100, 1_000)}
+          else
+            {0, 1_000_000}
+          end
+
+        _ ->
+          {0, 1_000_000}
+      end
+
+    resolve_hashes_stream(Chain.Block.hash(peak), peak_num + 1, min_num, max_depth)
     |> Stream.chunk_every(@resolve_fetch_batch_size)
     |> Stream.flat_map(&fetch_sync_blocks_batch/1)
     # Cause we select .parent_hash the corresponding data will not be present for the
     # first block
     |> Stream.drop_while(fn block -> block == nil end)
+  end
+
+  defp resolve_hashes_stream(start_hash, upper_num, min_num, max_depth) do
+    chunk_limit = min(max_depth, @resolve_chunk_size)
+    {rows, last_info} = fetch_resolve_chunk(start_hash, upper_num, min_num, chunk_limit)
+    hashes_desc = Enum.map(rows, fn row -> row[:hash] end)
+
+    if continue_resolve?(last_info, chunk_limit, min_num, max_depth) do
+      path =
+        Path.join(
+          System.tmp_dir!(),
+          "diode_sync_resolve_#{:erlang.unique_integer([:positive])}.bin"
+        )
+
+      try do
+        {:ok, fd} = :file.open(path, [:write, :raw, :binary])
+
+        count =
+          try do
+            initial_count = write_hashes_chunk(fd, hashes_desc, 0)
+            {_, last_parent, last_num} = last_info
+
+            spill_remaining_chunks(
+              fd,
+              last_parent,
+              last_num,
+              min_num,
+              max_depth - chunk_limit - 1,
+              initial_count
+            )
+          after
+            :file.close(fd)
+          end
+
+        stream_hashes_reverse_from_file(path, count)
+      catch
+        kind, reason ->
+          File.rm(path)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+    else
+      Enum.reverse(hashes_desc)
+    end
+  end
+
+  defp fetch_resolve_chunk(start_hash, upper_num, min_num, chunk_limit) do
+    rows =
+      query!(
+        """
+        WITH RECURSIVE parents_of(n, num, depth) AS (
+          VALUES(?1, ?4, 0)
+          UNION ALL
+          SELECT b.parent_hash, b.number, p.depth + 1
+          FROM parents_of p
+          CROSS JOIN blocks b ON b.hash = p.n
+          WHERE b.parent_hash IS NOT NULL
+            AND b.number >= ?2
+            AND b.number < p.num
+            AND p.depth < ?3
+        )
+        SELECT p.depth AS depth, b.hash AS hash, b.parent_hash AS parent_hash, b.number AS number
+        FROM parents_of p
+        CROSS JOIN blocks b ON b.hash = p.n
+        ORDER BY p.depth ASC
+        """,
+        [start_hash, min_num, chunk_limit, upper_num]
+      )
+
+    case List.last(rows) do
+      nil -> {[], nil}
+      last -> {rows, {last[:depth], last[:parent_hash], last[:number]}}
+    end
+  end
+
+  defp continue_resolve?(nil, _chunk_limit, _min_num, _remaining), do: false
+
+  defp continue_resolve?(
+         {last_depth, last_parent, last_num},
+         chunk_limit,
+         min_num,
+         remaining
+       ) do
+    last_depth >= chunk_limit and remaining - chunk_limit - 1 >= 0 and
+      is_binary(last_parent) and is_integer(last_num) and last_num > min_num
+  end
+
+  defp spill_remaining_chunks(_fd, _cursor, _upper_num, _min_num, remaining, count)
+       when remaining < 0 do
+    count
+  end
+
+  defp spill_remaining_chunks(fd, cursor, upper_num, min_num, remaining, count) do
+    chunk_limit = min(remaining, @resolve_chunk_size)
+    {rows, last_info} = fetch_resolve_chunk(cursor, upper_num, min_num, chunk_limit)
+    count = write_hashes_chunk(fd, Enum.map(rows, fn row -> row[:hash] end), count)
+
+    if continue_resolve?(last_info, chunk_limit, min_num, remaining) do
+      {_, last_parent, last_num} = last_info
+
+      spill_remaining_chunks(
+        fd,
+        last_parent,
+        last_num,
+        min_num,
+        remaining - chunk_limit - 1,
+        count
+      )
+    else
+      count
+    end
+  end
+
+  defp write_hashes_chunk(fd, hashes_desc, count) do
+    valid_hashes = Enum.filter(hashes_desc, &(is_binary(&1) and byte_size(&1) == 32))
+    :ok = :file.write(fd, IO.iodata_to_binary(valid_hashes))
+    count + length(valid_hashes)
+  end
+
+  defp stream_hashes_reverse_from_file(path, count) do
+    Stream.resource(
+      fn ->
+        {:ok, fd} = :file.open(path, [:read, :raw, :binary])
+        {fd, count}
+      end,
+      fn
+        {_fd, 0} = acc ->
+          {:halt, acc}
+
+        {fd, pos} ->
+          take = min(@resolve_fetch_batch_size, pos)
+          new_pos = pos - take
+          {:ok, data} = :file.pread(fd, new_pos * 32, take * 32)
+          hashes = for <<h::binary-size(32) <- data>>, do: h
+          {Enum.reverse(hashes), {fd, new_pos}}
+      end,
+      fn {fd, _pos} ->
+        :file.close(fd)
+        File.rm(path)
+      end
+    )
   end
 
   defp fetch_sync_blocks_batch([]), do: []

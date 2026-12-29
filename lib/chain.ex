@@ -451,8 +451,11 @@ defmodule Chain do
   end
 
   def import_blocks(blocks, validate_fast?) do
+    peak_hash = peak_hash()
+
     Stream.drop_while(blocks, fn block ->
-      block_by_hash?(Block.hash(block))
+      hash = Block.hash(block)
+      normative_block?(hash) or (block_by_hash?(hash) and Block.parent_hash(block) != peak_hash)
     end)
     |> do_import_blocks(validate_fast?)
   end
@@ -507,49 +510,71 @@ defmodule Chain do
       end
 
     block_hash = Block.hash(nextblock)
+    current_peak = last_added || peak_hash()
 
-    if block_by_hash?(block_hash) do
-      {:cont, {block_hash, last_added, added_tx_hashes, count + 1}}
-    else
-      validate_fast? =
-        validate_fast? and count > 10 and rem(Block.number(nextblock), 100) != 0
+    cond do
+      normative_block?(block_hash) ->
+        {:cont, {block_hash, last_added, added_tx_hashes, count + 1}}
 
-      Stats.tc(:vldt, fn -> Block.validate(nextblock, validate_fast?) end)
-      |> case do
-        %Chain.Block{} = block ->
-          case import_blocks_resolve_hash(block, nextblock) do
-            <<h::binary-size(32)>> ->
-              case add_block_bulk(h, Block.parent_hash(block)) do
-                :added ->
-                  tx_hashes =
-                    Enum.reduce(
-                      Block.transactions(block),
-                      added_tx_hashes,
-                      &[Transaction.hash(&1) | &2]
-                    )
+      block_by_hash?(block_hash) and Block.parent_hash(nextblock) != current_peak ->
+        {:cont, {block_hash, last_added, added_tx_hashes, count + 1}}
 
-                  {:cont, {h, h, tx_hashes, count + 1}}
-
-                :stored ->
-                  {:cont, {h, last_added, added_tx_hashes, count + 1}}
-              end
-
-            nil ->
-              Logger.error(
-                "Chain.import_blocks: missing block_hash after validate (number=#{Block.number(nextblock)})"
+      block_by_hash?(block_hash) ->
+        case add_block_bulk(block_hash, Block.parent_hash(nextblock)) do
+          :added ->
+            tx_hashes =
+              Enum.reduce(
+                Block.transactions(nextblock),
+                added_tx_hashes,
+                &[Transaction.hash(&1) | &2]
               )
 
-              {:halt, {{:missing_block_hash, block}, last_added, added_tx_hashes, count}}
-          end
+            {:cont, {block_hash, block_hash, tx_hashes, count + 1}}
 
-        nonblock ->
-          :io.format("Chain.import_blocks(2): Failed with ~p on: ~p~n", [
-            nonblock,
-            Block.printable(nextblock)
-          ])
+          :stored ->
+            {:cont, {block_hash, last_added, added_tx_hashes, count + 1}}
+        end
 
-          {:halt, {nonblock, last_added, added_tx_hashes, count}}
-      end
+      true ->
+        validate_fast? =
+          validate_fast? and count > 10 and rem(Block.number(nextblock), 100) != 0
+
+        Stats.tc(:vldt, fn -> Block.validate(nextblock, validate_fast?) end)
+        |> case do
+          %Chain.Block{} = block ->
+            case import_blocks_resolve_hash(block, nextblock) do
+              <<h::binary-size(32)>> ->
+                case add_block_bulk(h, Block.parent_hash(block)) do
+                  :added ->
+                    tx_hashes =
+                      Enum.reduce(
+                        Block.transactions(block),
+                        added_tx_hashes,
+                        &[Transaction.hash(&1) | &2]
+                      )
+
+                    {:cont, {h, h, tx_hashes, count + 1}}
+
+                  :stored ->
+                    {:cont, {h, last_added, added_tx_hashes, count + 1}}
+                end
+
+              nil ->
+                Logger.error(
+                  "Chain.import_blocks: missing block_hash after validate (number=#{Block.number(nextblock)})"
+                )
+
+                {:halt, {{:missing_block_hash, block}, last_added, added_tx_hashes, count}}
+            end
+
+          nonblock ->
+            :io.format("Chain.import_blocks(2): Failed with ~p on: ~p~n", [
+              nonblock,
+              Block.printable(nextblock)
+            ])
+
+            {:halt, {nonblock, last_added, added_tx_hashes, count}}
+        end
     end
   end
 
@@ -812,6 +837,9 @@ defmodule Chain do
         end
     end
   end
+
+  defp normative_block?(nil), do: false
+  defp normative_block?(hash) when is_binary(hash), do: is_integer(ets_lookup(hash))
 
   defp ets_lookup(hash) when is_binary(hash) do
     case do_ets_lookup(hash) do
