@@ -28,6 +28,12 @@ defmodule Chain.BlockCache do
     Sql.with_transaction(__MODULE__, fun)
   end
 
+  @default_max_size 10_000
+
+  def max_size() do
+    Diode.get_env_int("BLOCK_CACHE_SIZE", @default_max_size)
+  end
+
   def init(ets_extra) do
     with_transaction(fn db ->
       Sql.query!(db, """
@@ -40,7 +46,7 @@ defmodule Chain.BlockCache do
 
     :timer.send_interval(1000, :flush)
 
-    __MODULE__ = :ets.new(__MODULE__, [:named_table, :compressed, :public] ++ ets_extra)
+    EtsLru.new(__MODULE__, max_size(), fn _ -> true end, [:compressed] ++ ets_extra)
     {:ok, %Server{}}
   end
 
@@ -80,7 +86,7 @@ defmodule Chain.BlockCache do
 
   def reset() do
     query!("DELETE FROM blockcache")
-    :ets.delete_all_objects(__MODULE__)
+    EtsLru.flush(__MODULE__)
   end
 
   def warmup() do
@@ -134,14 +140,8 @@ defmodule Chain.BlockCache do
 
   defp cache?(hash) do
     case hash do
-      nil ->
-        nil
-
-      hash ->
-        case :ets.lookup(__MODULE__, hash) do
-          [{_hash, cache}] -> cache
-          [] -> nil
-        end
+      nil -> nil
+      hash -> EtsLru.get(__MODULE__, hash)
     end
   end
 
@@ -165,7 +165,7 @@ defmodule Chain.BlockCache do
             put_cache(hash, BlockProcess.with_block(block_ref, &create_cache/1))
 
           data ->
-            :ets.insert(__MODULE__, {hash, data})
+            EtsLru.put(__MODULE__, hash, data)
             data
         end
 
@@ -176,7 +176,7 @@ defmodule Chain.BlockCache do
 
   defp put_cache(hash, cache) do
     if hash != nil and cache != nil do
-      :ets.insert(__MODULE__, {hash, cache})
+      EtsLru.put(__MODULE__, hash, cache)
       GenServer.cast(__MODULE__, {:store, hash, cache})
     end
 
