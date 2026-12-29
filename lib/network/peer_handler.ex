@@ -23,6 +23,9 @@ defmodule Network.PeerHandler do
   @ping :ping
   @pong :pong
 
+  @default_sync_batch_bytes 2_000_000
+  @wire_zlib_level 1
+
   def find_node, do: @find_node
   def find_value, do: @find_value
   def store, do: @store
@@ -78,10 +81,18 @@ defmodule Network.PeerHandler do
     ssl_send(%{state | calls: calls}, call)
   end
 
-  def handle_cast({:sync_done, ret}, state = %{blocks: blocks}) do
+  def handle_cast({:sync_done, ret}, state = %{blocks: blocks, job: job}) do
+    if match?({_pid, _ref}, job) do
+      {_pid, ref} = job
+      Process.demonitor(ref, [:flush])
+    end
+
     state = %{state | job: nil}
 
     case ret do
+      :ok ->
+        {:noreply, %{state | blocks: nil, random_blocks: 0}}
+
       <<block_hash::binary-size(32)>> ->
         if blocks == nil or
              Chain.Block.number(blocks.peak) <=
@@ -122,7 +133,7 @@ defmodule Network.PeerHandler do
   end
 
   defp encode(msg) do
-    BertInt.encode!(msg)
+    BertInt.encode!(msg, @wire_zlib_level)
   end
 
   defp decode(msg) do
@@ -193,6 +204,14 @@ defmodule Network.PeerHandler do
   def handle_info({:ssl_closed, info}, state) do
     log(state, "Connection closed by remote. info: #{inspect(info)}")
     {:stop, :normal, state}
+  end
+
+  def handle_info({:DOWN, ref, :process, pid, reason}, state = %{job: {pid, ref}}) do
+    if reason != :normal do
+      log(state, "sync job exited abnormally: #{inspect(reason)}")
+    end
+
+    {:noreply, %{state | job: nil}}
   end
 
   def handle_info(msg, state) do
@@ -277,37 +296,64 @@ defmodule Network.PeerHandler do
   end
 
   defp handle_msg([@publish, blocks], state) when is_list(blocks) do
-    # For better resource usage we only let one process sync at full
-    # throttle
+    # Only one peer drives full-throttle catch-up sync at a time; never sleep
+    # inside the PeerHandler GenServer (that freezes heartbeats and RPCs).
+    active? =
+      case state.blocks do
+        %{peak: peak, oldest: oldest} ->
+          len = Block.number(peak) - Block.number(oldest)
 
-    with %{peak: peak, oldest: oldest} <- state.blocks do
-      len = Block.number(peak) - Block.number(oldest)
+          if Chain.is_active_sync(len > 10) do
+            if len > 10 do
+              log(
+                state,
+                "Downloading block #{Block.number(oldest)}/#{Block.number(peak)} (#{len})"
+              )
+            end
 
-      Chain.throttle_sync(
-        len > 10,
-        "Downloading block #{Block.number(oldest)}/#{Block.number(peak)} (#{len}) from #{name(state)}"
-      )
-    end
+            true
+          else
+            false
+          end
 
-    # Actual syncing
-    prev_oldest = get_in(state, [:blocks, :oldest])
-
-    Enum.reduce_while(blocks, {"ok", state}, fn block, {_, state} ->
-      case handle_msg([@publish, block], state) do
-        {response, state} -> {:cont, {response, state}}
-        other -> {:halt, other}
+        nil ->
+          true
       end
-    end)
-    |> case do
-      {response, state} ->
-        if state.blocks == nil or state.blocks.oldest == prev_oldest do
-          {[@response, @publish, "ok"], state}
-        else
-          {response, state}
-        end
 
-      other ->
-        other
+    if not active? do
+      {[@response, @publish, "ok"], state}
+    else
+      # Actual syncing
+      prev_oldest = get_in(state, [:blocks, :oldest])
+
+      Enum.reduce_while(blocks, {"ok", state}, fn block, {_, state} ->
+        case handle_msg([@publish, block], state) do
+          {response, state} -> {:cont, {response, state}}
+          other -> {:halt, other}
+        end
+      end)
+      |> case do
+        {response, state} ->
+          cond do
+            state.blocks == nil or state.blocks.oldest == prev_oldest ->
+              {[@response, @publish, "ok"], state}
+
+            match?([@response, @publish, "missing_parent", _], response) or state.job != nil ->
+              {response, state}
+
+            not Chain.block_by_hash?(Block.parent_hash(state.blocks.oldest)) ->
+              # Ensure progress continues even if the tail block in the batch was
+              # already known or rejected by miner_signature_valid?.
+              {[@response, @publish, "missing_parent", Block.parent_hash(state.blocks.oldest)],
+               state}
+
+            true ->
+              {response, state}
+          end
+
+        other ->
+          other
+      end
     end
   end
 
@@ -330,24 +376,7 @@ defmodule Network.PeerHandler do
   end
 
   defp handle_msg([@response, @publish, "missing_parent", parent_hash], state) do
-    # if there is a missing parent we're batching 65k blocks at once
-    parents =
-      Enum.reduce_while(Chain.blocks(parent_hash), [], fn block, blocks ->
-        block = Block.export(block)
-
-        if Chain.Block.miner_signature_valid?(block) do
-          next = [block | blocks]
-
-          if byte_size(:erlang.term_to_binary(next)) > 260_000 do
-            {:halt, next}
-          else
-            {:cont, next}
-          end
-        else
-          {:cont, blocks}
-        end
-      end)
-      |> Enum.reverse()
+    parents = build_sync_batch(Chain.blocks(parent_hash), sync_batch_bytes())
 
     case parents do
       [] ->
@@ -358,10 +387,14 @@ defmodule Network.PeerHandler do
         respond(state, err)
 
       _other ->
-        # Creating a second round to finish this, need to
-        # retop the last call
-        {{:value, call}, calls} = :queue.out(state.calls)
-        calls = :queue.in(call, calls)
+        # Keep the pending call at the front of the queue so responses stay paired
+        # with their original callers.
+        calls =
+          case :queue.out(state.calls) do
+            {{:value, call}, rest} -> :queue.in_r(call, rest)
+            {:empty, rest} -> rest
+          end
+
         ssl_send(%{state | calls: calls}, [@publish, parents])
     end
   end
@@ -382,6 +415,32 @@ defmodule Network.PeerHandler do
   defp handle_msg(msg, state) do
     log(state, "Unhandled: #{inspect(msg)}")
     {:noreply, state}
+  end
+
+  @doc false
+  def build_sync_batch(blocks, max_bytes \\ @default_sync_batch_bytes) do
+    {parents, _bytes} =
+      Enum.reduce_while(blocks, {[], 0}, fn block, {acc, size} ->
+        block = Block.export(block)
+
+        if Chain.Block.miner_signature_valid?(block) do
+          block_bytes = :erlang.external_size(block)
+
+          if acc != [] and size + block_bytes > max_bytes do
+            {:halt, {acc, size}}
+          else
+            {:cont, {[block | acc], size + block_bytes}}
+          end
+        else
+          {:cont, {acc, size}}
+        end
+      end)
+
+    Enum.reverse(parents)
+  end
+
+  defp sync_batch_bytes() do
+    Diode.get_env_int("SYNC_BATCH_BYTES", @default_sync_batch_bytes)
   end
 
   # Block is based on unknown predecessor
@@ -451,17 +510,25 @@ defmodule Network.PeerHandler do
   defp do_handle_block(block, state = %{job: job}) do
     if Chain.is_active_sync(true) and Process.whereis(:active_sync_job) == nil and job == nil do
       me = self()
+      blocks = state.blocks
 
       job =
-        spawn_link(fn ->
+        spawn_monitor(fn ->
           Process.register(self(), :active_sync_job)
-          count = Model.SyncSql.count(state.blocks)
+          count = Model.SyncSql.count(blocks)
           validate_fast? = count > 100
           log(state, "Importing #{count} blocks fastmode=#{validate_fast?}")
 
           ret =
-            Stream.concat([block], Model.SyncSql.resolve(state.blocks))
-            |> Chain.import_blocks(validate_fast?)
+            try do
+              Stream.concat([block], Model.SyncSql.resolve(blocks))
+              |> Chain.import_blocks(validate_fast?)
+            catch
+              kind, reason ->
+                if Process.whereis(:active_sync) != nil, do: Process.unregister(:active_sync)
+                PubSub.publish(:rpc, {:rpc, :syncing, false})
+                {:error, {kind, reason}}
+            end
 
           GenServer.cast(me, {:sync_done, ret})
         end)
@@ -473,13 +540,17 @@ defmodule Network.PeerHandler do
   end
 
   defp respond(state, msg) do
-    {{:value, {_call, from}}, calls} = :queue.out(state.calls)
+    case :queue.out(state.calls) do
+      {{:value, {_call, from}}, calls} ->
+        if from != nil do
+          :ok = GenServer.reply(from, msg)
+        end
 
-    if from != nil do
-      :ok = GenServer.reply(from, msg)
+        {:noreply, %{state | calls: calls}}
+
+      {:empty, calls} ->
+        {:noreply, %{state | calls: calls}}
     end
-
-    {:noreply, %{state | calls: calls}}
   end
 
   defp ssl_send(state = %{socket: socket, last_send: prev}, data) do
