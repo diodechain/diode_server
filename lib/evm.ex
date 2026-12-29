@@ -41,11 +41,6 @@ defmodule Evm do
 
     @type t :: %Evm.Task{}
 
-    @spec store(Evm.Task.t()) :: list()
-    def store(%Task{chain_state: state} = task) do
-      State.storage_to_list(state, address(task))
-    end
-
     def code(%Task{code: code}), do: code
     def coinbase(%Task{coinbase: coinbase}), do: coinbase
     def difficulty(%Task{difficulty: difficulty}), do: difficulty
@@ -55,9 +50,6 @@ defmodule Evm do
     def number(%Task{number: number}), do: number
 
     def address(%Task{tx: tx}), do: Transaction.to(tx)
-
-    def account(%Task{chain_state: state} = task),
-      do: State.ensure_account(state, address(task))
 
     def call_contract(task = %Task{chain_state: state}, target, kind, gas, value, call_data, salt) do
       target = <<target::unsigned-size(160)>>

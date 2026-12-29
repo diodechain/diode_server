@@ -14,6 +14,7 @@
 /priv/merkletree_nif.so
 /priv/merkletree_nif.asan.so
 /priv/merkletree_nif.so.bak*
+/priv/reports/
 # Profiling / measurement outputs (see scripts/profile_*.sh)
 /tmp/
 /leak_state.bin

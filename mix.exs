@@ -119,7 +119,8 @@ defmodule Diode.Mixfile do
 
       # linting
       {:dialyxir, "~> 1.1", only: [:dev], runtime: false},
-      {:credo, "~> 1.5", only: [:dev, :test], runtime: false}
+      {:credo, "~> 1.5", only: [:dev, :test], runtime: false},
+      {:dead_code, github: "dominicletz/dead_code", tag: "v0.3.0", only: [:dev], runtime: false}
     ]
   end
 end

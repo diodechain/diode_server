@@ -22,6 +22,7 @@ jobs:
         mix deps.get
         make -C deps/libsecp256k1/
         mix lint
+        mix dead_code.check
         # mix test
 
   nif_concurrency_smoke:

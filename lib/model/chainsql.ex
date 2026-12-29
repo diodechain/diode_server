@@ -318,29 +318,6 @@ defmodule Model.ChainSql do
     end)
   end
 
-  def set_normative_all() do
-    peak = peak_block()
-    query!(__MODULE__, "UPDATE blocks SET number = null", [])
-    set_normative_all(__MODULE__, peak)
-  end
-
-  defp set_normative_all(_db, nil) do
-    :ok
-  end
-
-  defp set_normative_all(db, block_ref) do
-    hash = BlockProcess.with_block(block_ref, &Block.number/1)
-    Writer.wait_for_flush(hash, "set_normative_all")
-
-    parent_hash =
-      BlockProcess.with_block(block_ref, fn block ->
-        do_put_block_number(db, block)
-        Block.parent_hash(block)
-      end)
-
-    set_normative_all(db, parent_hash)
-  end
-
   defp set_normative(db, block_ref) do
     {parent_hash, hash, number} =
       BlockProcess.with_block(block_ref, fn block ->
@@ -378,16 +355,6 @@ defmodule Model.ChainSql do
   def put_new_block(block) do
     Writer.submit_new_block(block)
     true
-  end
-
-  def do_put_new_block(db, block, encoded_state \\ nil) do
-    encoded_state = encoded_state || prepare_state(block)
-    encoded_data = prepare_data(block)
-
-    with_transaction(
-      db,
-      fn tx_db -> do_put_new_block_in_tx(tx_db, block, encoded_state, encoded_data) end
-    )
   end
 
   def do_put_new_block_in_tx(db, block, encoded_state, encoded_data \\ nil) do
@@ -513,10 +480,6 @@ defmodule Model.ChainSql do
 
   def peak_block() do
     fetch!("SELECT data FROM blocks ORDER BY number DESC LIMIT 1")
-  end
-
-  def final_block() do
-    fetch!("SELECT data FROM blocks WHERE final = true ORDER BY number DESC LIMIT 1")
   end
 
   def block_by_hash(hash) do
@@ -670,83 +633,8 @@ defmodule Model.ChainSql do
     end)
   end
 
-  def top_blocks(count) when is_integer(count) do
-    Sql.query!(
-      __MODULE__,
-      "SELECT data FROM blocks WHERE number NOT NULL ORDER BY number DESC LIMIT #{count}",
-      call_timeout: @infinity
-    )
-    |> Enum.map(fn [data: data] -> BertInt.decode!(data) end)
-  end
-
-  @split_size 500_000
-  def all_block_hashes() do
-    case query!("SELECT MAX(number) as number FROM blocks") do
-      [] ->
-        []
-
-      [[number: num]] ->
-        partitions = floor(num / @split_size)
-
-        Enum.map(0..partitions, fn n ->
-          from = n * @split_size
-          to = (n + 1) * @split_size
-          Task.async(fn -> select_hashes(from, to) end)
-        end)
-        |> Stream.map(fn task -> Task.await(task, :infinity) end)
-        |> Stream.concat()
-    end
-  end
-
-  def prefetch_name(number, hash) do
-    Diode.data_dir("prefetch_cache_#{number}_#{Base.encode16(hash, case: :lower)}")
-  end
-
-  def select_hashes(from, to) do
-    with [[hash: hash]] <-
-           query!(__MODULE__, "SELECT hash FROM blocks WHERE number = ?1", bind: [to - 1]),
-         {:ok, binary} <- File.read(prefetch_name(to, hash)) do
-      [BertInt.safe_binary_to_term!(binary)]
-    else
-      _ ->
-        {:ok, db} = Sql.start_database(Db.Default)
-
-        ret =
-          Sql.query!(
-            db,
-            "SELECT parent, hash, number FROM blocks WHERE number >= ?1 AND number < ?2 ORDER BY number",
-            bind: [from, to]
-          )
-
-        Sqlitex.Server.stop(db)
-
-        if length(ret) == @split_size do
-          [parent: _, hash: hash, number: _] = List.last(ret)
-
-          prefetch =
-            {:prefetch,
-             Enum.flat_map(ret, fn [parent: _, hash: hash, number: number] ->
-               [{hash, number}, {number, hash}]
-             end)}
-
-          File.write!(prefetch_name(to, hash), :erlang.term_to_binary(prefetch, [:compressed]))
-        end
-
-        ret
-    end
-  end
-
   def query!(sql) do
     Sql.query!(__MODULE__, sql)
-  end
-
-  def alt_blocks() do
-    Sql.query!(__MODULE__, "SELECT data FROM blocks WHERE number IS NULL",
-      call_timeout: @infinity
-    )
-    |> Enum.map(fn [data: data] ->
-      data |> BertInt.decode!() |> Block.repair_transaction_hash()
-    end)
   end
 
   def clear_alt_blocks() do

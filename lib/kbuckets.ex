@@ -199,31 +199,6 @@ defmodule KBuckets do
     key
   end
 
-  def do_nearest_n({:leaf, _prefix, bucket}, _key, _n) do
-    Map.values(bucket)
-  end
-
-  def do_nearest_n({:node, prefix, zero, one}, key, n) do
-    x = bit_size(prefix)
-
-    {far, near} =
-      case key do
-        <<^prefix::bitstring-size(^x), @zero::bitstring, _::bitstring>> ->
-          {one, zero}
-
-        <<^prefix::bitstring-size(^x), @one::bitstring, _::bitstring>> ->
-          {zero, one}
-      end
-
-    result = do_nearest_n(near, key, n)
-
-    if length(result) < n do
-      result ++ Enum.take(do_to_list(far), n - length(result))
-    else
-      result
-    end
-  end
-
   def delete_item({:kbucket, self_id, tree}, item) do
     key = key(item)
 

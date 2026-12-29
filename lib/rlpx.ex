@@ -16,15 +16,6 @@ defmodule Rlpx do
     bin2num(Base16.decode(bin))
   end
 
-  @spec num2bin(non_neg_integer) :: binary
-  def num2bin(0) do
-    ""
-  end
-
-  def num2bin(num) when is_integer(num) do
-    :binary.encode_unsigned(num)
-  end
-
   @spec bin2num(binary()) :: non_neg_integer()
   def bin2num("") do
     0
@@ -32,16 +23,6 @@ defmodule Rlpx do
 
   def bin2num(bin) when is_binary(bin) do
     :binary.decode_unsigned(bin)
-  end
-
-  @spec bin2int(binary) :: integer
-  def bin2int(bin) when is_binary(bin) do
-    num = bin2num(bin)
-
-    case rem(num, 2) do
-      0 -> div(num, 2)
-      1 -> -div(num - 1, 2)
-    end
   end
 
   @spec hex2addr(binary()) :: nil | binary()

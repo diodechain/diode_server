@@ -229,7 +229,6 @@ defmodule Chain.BlockCache do
   #########################################################
 
   defdelegate append_transaction(block, tx, trace? \\ false), to: Block
-  defdelegate create(parent, transactions, miner, time, trace? \\ false), to: Block
 
   @spec create_empty(
           Chain.Block.t(),
@@ -237,24 +236,14 @@ defmodule Chain.BlockCache do
           non_neg_integer
         ) :: Chain.Block.t()
   defdelegate create_empty(parent, miner, time), to: Block
-  defdelegate coinbase(block), to: Block
-  defdelegate encode_transactions(transactions), to: Block
   defdelegate export(block), to: Block
   defdelegate extra_data(block), to: Block
   defdelegate finalize_header(block), to: Block
   defdelegate gas_fees(block), to: Block
   defdelegate gas_limit(block), to: Block
-  defdelegate gas_price(block), to: Block
   defdelegate gas_used(block), to: Block
   defdelegate hash(block), to: Block
-  defdelegate hash_in_target?(block, hash), to: Block
   defdelegate hash_target(block), to: Block
-  defdelegate hash_valid?(block), to: Block
-  defdelegate header(block), to: Block
-  defdelegate in_final_window?(block), to: Block
-  defdelegate increment_nonce(block, n), to: Block
-  defdelegate set_nonce(block, n), to: Block
-  defdelegate set_timestamp(block, timestamp), to: Block
   defdelegate logs(block), to: Block
   defdelegate logs_bloom(block), to: Block
   defdelegate miner(block), to: Block
@@ -264,22 +253,16 @@ defmodule Chain.BlockCache do
   defdelegate printable(block), to: Block
   defdelegate receipts(block), to: Block
   defdelegate receipts_root(block), to: Block
-  defdelegate sign(block, priv), to: Block
   defdelegate simulate(block), to: Block
   defdelegate size(block), to: Block
   defdelegate state(block), to: Block
   defdelegate state_hash(block), to: Block
-  defdelegate state_root_hashes(block), to: Block
-  defdelegate strip_state(block), to: Block
   defdelegate timestamp(block), to: Block
-  defdelegate transaction(block, hash), to: Block
   defdelegate transaction_gas(block, transaction), to: Block
   defdelegate transaction_index(block, transaction), to: Block
-  defdelegate transaction_out(block, transaction), to: Block
   defdelegate transactions(block), to: Block
   defdelegate transaction_status(block, transaction), to: Block
   defdelegate txhash(block), to: Block
-  defdelegate state_consistent?(block), to: Block
   defdelegate validate(block, fast), to: Block
   defdelegate ensure_state(block), to: Block
   defdelegate with_parent(block, fun), to: Block

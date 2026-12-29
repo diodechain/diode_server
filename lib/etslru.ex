@@ -18,10 +18,6 @@ defmodule EtsLru do
     name
   end
 
-  def destroy(name) do
-    :ets.delete(name)
-  end
-
   def put(lru, key, value) do
     filter_fun = filter(lru)
 
@@ -86,12 +82,6 @@ defmodule EtsLru do
           end)
       end
     end
-  end
-
-  def update(lru, key, fun) do
-    :global.trans({key, self()}, fn ->
-      put(lru, key, eval(fun))
-    end)
   end
 
   def fetch_nolock(lru, key, fun) do

@@ -23,8 +23,6 @@ defmodule Chain.Pool do
   @min_tx_gas 21_000
 
   def max_pool_size(), do: @max_pool_size
-  def max_per_sender(), do: @max_per_sender
-  def max_nonce_gap(), do: @max_nonce_gap
 
   @spec within_nonce_gap?(Transaction.t(), Chain.State.t(), non_neg_integer()) :: boolean()
   def within_nonce_gap?(%Transaction{} = tx, %Chain.State{} = state, max_gap \\ @max_nonce_gap) do
