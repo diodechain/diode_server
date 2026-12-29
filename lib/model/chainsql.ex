@@ -24,7 +24,7 @@ defmodule Model.ChainSql do
     use GenServer
     alias Model.ChainSql
     alias Model.ChainSql.Writer
-    defstruct blocks: [], db: nil
+    defstruct blocks: :queue.new(), db: nil
 
     def start_link([]) do
       GenServer.start_link(__MODULE__, %Writer{}, name: __MODULE__, hibernate_after: 5_000)
@@ -115,35 +115,37 @@ defmodule Model.ChainSql do
 
     @impl true
     def handle_call({:submit, block}, _from, state = %Writer{blocks: blocks}) do
-      {:reply, :ok, write(%Writer{state | blocks: blocks ++ [block]})}
+      {:reply, :ok, write(%Writer{state | blocks: :queue.in(block, blocks)})}
     end
 
-    def handle_call(:wait_for_done, _from, state = %Writer{blocks: []}) do
-      {:reply, :ok, state}
-    end
-
-    def handle_call(:wait_for_done, _from, state = %Writer{}) do
-      {:reply, :more, write(state)}
+    def handle_call(:wait_for_done, _from, state = %Writer{blocks: blocks}) do
+      if :queue.is_empty(blocks) do
+        {:reply, :ok, state}
+      else
+        {:reply, :more, write(state)}
+      end
     end
 
     @impl true
     def handle_cast({:submit, block}, state = %Writer{blocks: blocks}) do
       GenServer.cast(self(), :write)
-      {:noreply, %Writer{state | blocks: blocks ++ [block]}}
+      {:noreply, %Writer{state | blocks: :queue.in(block, blocks)}}
     end
 
     def handle_cast(:write, state) do
       {:noreply, write(state)}
     end
 
-    defp write(state = %Writer{blocks: []}) do
-      state
-    end
+    defp write(state = %Writer{blocks: blocks, db: db}) do
+      case :queue.out(blocks) do
+        {:empty, _} ->
+          state
 
-    defp write(state = %Writer{blocks: [a | rest], db: db}) do
-      do_write({db, a})
-      GenServer.cast(self(), :write)
-      %Writer{state | blocks: rest}
+        {{:value, a}, rest} ->
+          do_write({db, a})
+          GenServer.cast(self(), :write)
+          %Writer{state | blocks: rest}
+      end
     end
 
     defp do_write({db, {:num, block_ref}}) do
@@ -328,7 +330,7 @@ defmodule Model.ChainSql do
             Block.hash(block),
             Block.parent_hash(block),
             Block.miner(block) |> Wallet.pubkey!(),
-            Block.strip_state(block) |> BertInt.encode_zstd!(),
+            Block.strip_state(block) |> BertInt.encode_zstd!(3),
             encoded_state
           ]
         )
@@ -705,7 +707,7 @@ defmodule Model.ChainSql do
     nr <= @jump_size or rem(nr, @jump_size) == 1
   end
 
-  def prepare_state(block, level \\ 11) do
+  def prepare_state(block, level \\ 3) do
     state = %Chain.State{} = Block.state(block)
 
     if is_jumpblock(block) do
@@ -729,7 +731,7 @@ defmodule Model.ChainSql do
     end
   end
 
-  def prepare_data(block, level \\ 11) do
+  def prepare_data(block, level \\ 3) do
     Block.strip_state(block) |> BertInt.encode_zstd!(level)
   end
 
@@ -748,7 +750,7 @@ defmodule Model.ChainSql do
     [[size: size]] =
       Sql.query!(
         db,
-        "SELECT (length(hex(state))+length(hex(data)))/2 AS size FROM blocks WHERE number = ?1",
+        "SELECT octet_length(state)+octet_length(data) AS size FROM blocks WHERE number = ?1",
         bind: [block_number]
       )
 

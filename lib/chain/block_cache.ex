@@ -71,7 +71,7 @@ defmodule Chain.BlockCache do
     end
   end
 
-  def handle_info(:flush, state = %Server{store_buffer: []}) do
+  def handle_info(:flush, state = %Server{store_buffer: buffer}) when map_size(buffer) == 0 do
     {:noreply, state}
   end
 
