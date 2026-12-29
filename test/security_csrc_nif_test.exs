@@ -87,7 +87,9 @@ defmodule SecurityCsrcNifTest do
     base = CAccountMap.storage_put_map(base, %{addr => slots})
     compacted = CMerkleTree.account_map_compact(base)
 
-    # Strip cached :root_hash so has_root starts false and concurrent clones contend on root_mtx (F10)
+    # Omitting :root_hash makes uncompact_state materialize live storage, so this covers
+    # concurrent clone reads of storage roots; the C++-only lazy `CompactStorage::root_mtx`
+    # path (has_root == false) is not reachable from the NIF API (R3-4).
     unseeded =
       Map.new(compacted, fn {k, acct} ->
         {k, Map.delete(acct, :root_hash)}

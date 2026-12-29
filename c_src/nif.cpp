@@ -1315,14 +1315,15 @@ static merkletree *materialize_storage(AccountEntry &entry)
         entry.compact_storage.reset();
         return entry.storage;
     }
-    merkletree *mt = alloc_merkletree_resource();
+    ResourceGuard<merkletree> mt_guard(alloc_merkletree_resource());
+    merkletree *mt = mt_guard.get();
     {
         Lock lock(mt);
         for (auto &slot : entry.compact_storage->slots) {
             mt->shared_state->tree.insert_item(slot.key, slot.value);
         }
     }
-    entry.storage = mt;
+    entry.storage = mt_guard.release();
     entry.compact_storage.reset();
     return entry.storage;
 }
@@ -1453,14 +1454,15 @@ static merkletree *storage_for_diff_side(DiffAccountSide &side, merkletree **tem
     if (!side.compact_storage || side.compact_storage->slots.empty()) {
         return empty_storage_tree;
     }
-    merkletree *mt = alloc_merkletree_resource();
-    *temp_out = mt;
+    ResourceGuard<merkletree> mt_guard(alloc_merkletree_resource());
+    merkletree *mt = mt_guard.get();
     {
         Lock lock(mt);
         for (auto &slot : side.compact_storage->slots) {
             mt->shared_state->tree.insert_item(slot.key, slot.value);
         }
     }
+    *temp_out = mt_guard.release();
     return mt;
 }
 
@@ -2219,27 +2221,24 @@ static bool parse_compact_storage(ErlNifEnv *env, ERL_NIF_TERM storage_term,
             (strcmp(atom, "MapMerkleTree") == 0 ||
              strcmp(atom, "Elixir.MapMerkleTree") == 0)) {
             ERL_NIF_TERM key, value;
-            ErlNifMapIterator iter;
-            if (!enif_map_iterator_create(env, elems[2], &iter, ERL_NIF_MAP_ITERATOR_FIRST)) {
+            MapIteratorGuard iter_guard(env);
+            if (!iter_guard.create(elems[2], ERL_NIF_MAP_ITERATOR_FIRST)) {
                 return false;
             }
 
-            while (enif_map_iterator_get_pair(env, &iter, &key, &value)) {
+            while (enif_map_iterator_get_pair(env, &iter_guard.iter, &key, &value)) {
                 ErlNifBinary key_binary, value_binary;
                 if (!enif_inspect_binary(env, key, &key_binary) ||
                     !enif_inspect_binary(env, value, &value_binary)) {
-                    enif_map_iterator_destroy(env, &iter);
                     return false;
                 }
                 StorageSlot slot;
                 if (!decode_storage_slot(key_binary, value_binary, slot)) {
-                    enif_map_iterator_destroy(env, &iter);
                     return false;
                 }
                 entry.compact_storage->slots.push_back(std::move(slot));
-                enif_map_iterator_next(env, &iter);
+                enif_map_iterator_next(env, &iter_guard.iter);
             }
-            enif_map_iterator_destroy(env, &iter);
             return true;
         }
     }
