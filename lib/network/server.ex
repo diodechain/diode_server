@@ -22,6 +22,7 @@ defmodule Network.Server do
             opts: %{},
             pid: nil,
             acceptors: %{},
+            in_flight: %{},
             self_conns: []
 
   @type t :: %Network.Server{
@@ -31,6 +32,7 @@ defmodule Network.Server do
           ports: [integer()],
           opts: %{},
           acceptors: %{integer() => pid()},
+          in_flight: %{integer() => reference()},
           pid: pid(),
           self_conns: []
         }
@@ -71,12 +73,15 @@ defmodule Network.Server do
         end
       end)
 
+    in_flight = Map.new(ports, fn port -> {port, :atomics.new(1, signed: true)} end)
+
     {:ok,
      %Network.Server{
        sockets: sockets,
        protocol: protocolHandler,
        ports: ports,
        opts: opts,
+       in_flight: in_flight,
        pid: self()
      }, {:continue, :accept}}
   end
@@ -137,12 +142,18 @@ defmodule Network.Server do
     end
   end
 
-  def handle_acceptor_exit(state = %{acceptors: acceptors}, port, pid, reason) do
+  def handle_acceptor_exit(
+        state = %{acceptors: acceptors, in_flight: in_flight},
+        port,
+        pid,
+        reason
+      ) do
     :io.format("~p acceptor crashed ~p~n", [state.protocol, reason])
+    counter = Map.fetch!(in_flight, port)
 
     acceptors =
       Map.delete(acceptors, pid)
-      |> Map.put(spawn_link(fn -> do_accept(state, port) end), port)
+      |> Map.put(spawn_link(fn -> do_accept(state, port, counter) end), port)
 
     {:noreply, %{state | acceptors: acceptors}}
   end
@@ -273,10 +284,11 @@ defmodule Network.Server do
   end
 
   @impl true
-  def handle_continue(:accept, state = %{ports: ports}) do
+  def handle_continue(:accept, state = %{ports: ports, in_flight: in_flight}) do
     acceptors =
       Enum.reduce(ports, %{}, fn port, acceptors ->
-        Map.put(acceptors, spawn_link(fn -> do_accept(state, port) end), port)
+        counter = Map.fetch!(in_flight, port)
+        Map.put(acceptors, spawn_link(fn -> do_accept(state, port, counter) end), port)
       end)
 
     {:noreply, %{state | acceptors: acceptors}}
@@ -285,7 +297,7 @@ defmodule Network.Server do
   @max_concurrent_handshakes 128
   @handshake_timeout_ms 10_000
 
-  defp do_accept(state, port, in_flight \\ :atomics.new(1, signed: true)) do
+  defp do_accept(state, port, in_flight) do
     case :ssl.transport_accept(state.sockets[port], 1000) do
       {:error, :timeout} ->
         :ok
@@ -293,6 +305,9 @@ defmodule Network.Server do
       {:error, :closed} ->
         # Connection abort before handshake
         Logger.info("#{state.protocol} Anomaly - Connection closed before TLS handshake")
+
+      {:error, reason} ->
+        Logger.warning("#{state.protocol} transport_accept error: #{inspect(reason)}")
 
       {:ok, newSocket} ->
         if :atomics.add_get(in_flight, 1, 1) > @max_concurrent_handshakes do

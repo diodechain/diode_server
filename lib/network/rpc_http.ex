@@ -18,7 +18,7 @@ defmodule Network.RpcHttp do
       # "access-control-allow-credentials" => "true",
       "access-control-allow-origin" => "*",
       "access-control-allow-methods" => "POST, GET",
-      "access-control-allow-headers" => "Content-Type",
+      "access-control-allow-headers" => "Content-Type, Authorization",
       # "access-control-expose-headers" => "content-type",
       "content-type" => "application/json"
     }
@@ -78,7 +78,10 @@ defmodule Network.RpcHttp do
 
       token ->
         is_local(conn.remote_ip) or
-          Plug.Conn.get_req_header(conn, "authorization") == ["Bearer " <> token]
+          case Plug.Conn.get_req_header(conn, "authorization") do
+            ["Bearer " <> supplied] -> Plug.Crypto.secure_compare(supplied, token)
+            _ -> false
+          end
     end
   end
 

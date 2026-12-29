@@ -4,13 +4,16 @@
 defmodule Chain.Pool do
   alias Chain.Transaction
   use GenServer
-  defstruct transactions: %{}
+  defstruct transactions: %{}, meta: %{}, sender_counts: %{}, next_seq: 0
   @type t :: %Chain.Pool{}
 
   @max_pool_size 10_000
+  @max_per_sender 64
   @max_nonce_gap 64
+  @default_ttl_seconds 3_600
 
   def max_pool_size(), do: @max_pool_size
+  def max_per_sender(), do: @max_per_sender
   def max_nonce_gap(), do: @max_nonce_gap
 
   @spec within_nonce_gap?(Transaction.t(), Chain.State.t(), non_neg_integer()) :: boolean()
@@ -41,30 +44,48 @@ defmodule Chain.Pool do
   end
 
   def remove_transactions(keys) do
-    call(fn pool = %{transactions: transactions}, _from ->
-      {:reply, :ok, %{pool | transactions: Map.drop(transactions, keys)}}
+    call(fn pool, _from ->
+      {:reply, :ok, drop_keys(pool, keys)}
     end)
   end
 
-  @spec add_transaction(Transaction.t(), boolean()) :: Transaction.t() | {:error, :pool_full}
+  @spec add_transaction(Transaction.t(), boolean()) ::
+          Transaction.t() | {:error, :pool_full | :sender_pool_full}
   def add_transaction(%Transaction{} = tx, broadcast \\ false) do
     key = Transaction.hash(tx)
+    from = safe_from(tx)
+    gas_price = Transaction.gas_price(tx)
+    now = System.os_time(:second)
+    ttl = ttl_seconds()
 
     result =
-      call(fn pool = %{transactions: old_txs}, _from ->
-        exists = Map.has_key?(old_txs, key)
+      call(fn pool, _from ->
+        pool = evict_expired(pool, now - ttl)
 
-        if not exists and map_size(old_txs) >= @max_pool_size do
-          {:reply, :pool_full, pool}
-        else
-          new_txs = Map.put(old_txs, key, tx)
-          {:reply, {:ok, exists}, %{pool | transactions: new_txs}}
+        cond do
+          Map.has_key?(pool.transactions, key) ->
+            {:reply, {:ok, true}, pool}
+
+          from != nil and Map.get(pool.sender_counts, from, 0) >= @max_per_sender ->
+            {:reply, {:error, :sender_pool_full}, pool}
+
+          map_size(pool.transactions) >= @max_pool_size ->
+            case evict_lowest_fee(pool, gas_price) do
+              {:ok, pruned} ->
+                {:reply, {:ok, false}, insert_tx(pruned, key, tx, from, gas_price, now)}
+
+              :full ->
+                {:reply, {:error, :pool_full}, pool}
+            end
+
+          true ->
+            {:reply, {:ok, false}, insert_tx(pool, key, tx, from, gas_price, now)}
         end
       end)
 
     case result do
-      :pool_full ->
-        {:error, :pool_full}
+      {:error, reason} ->
+        {:error, reason}
 
       {:ok, exists} ->
         if broadcast do
@@ -81,21 +102,112 @@ defmodule Chain.Pool do
   def replace_transaction(old_tx, new_tx) do
     old_key = Transaction.hash(old_tx)
     new_key = Transaction.hash(new_tx)
+    from = safe_from(new_tx)
+    gas_price = Transaction.gas_price(new_tx)
+    now = System.os_time(:second)
 
-    cast(fn pool = %{transactions: transactions} ->
-      txs =
-        Map.put(transactions, new_key, new_tx)
-        |> Map.delete(old_key)
+    cast(fn pool ->
+      pool =
+        pool
+        |> drop_keys([old_key])
+        |> insert_tx(new_key, new_tx, from, gas_price, now)
 
-      {:noreply, %{pool | transactions: txs}}
+      {:noreply, pool}
     end)
   end
 
   @spec flush() :: [Transaction.t()]
   def flush() do
-    call(fn pool = %{transactions: transactions}, _from ->
-      {:reply, Map.values(transactions), %{pool | transactions: %{}}}
+    call(fn %{transactions: transactions}, _from ->
+      {:reply, Map.values(transactions), %Chain.Pool{}}
     end)
+  end
+
+  defp safe_from(tx) do
+    Transaction.from(tx)
+  rescue
+    _ -> nil
+  end
+
+  defp ttl_seconds() do
+    case System.get_env("TX_POOL_TTL_SECONDS") do
+      nil ->
+        @default_ttl_seconds
+
+      val ->
+        case Integer.parse(val) do
+          {n, ""} when n > 0 -> n
+          _ -> @default_ttl_seconds
+        end
+    end
+  end
+
+  defp insert_tx(pool, key, tx, from, gas_price, now) do
+    seq = pool.next_seq + 1
+    meta = Map.put(pool.meta, key, {from, gas_price, seq, now})
+    txs = Map.put(pool.transactions, key, tx)
+
+    sender_counts =
+      if from != nil do
+        Map.update(pool.sender_counts, from, 1, &(&1 + 1))
+      else
+        pool.sender_counts
+      end
+
+    %{pool | transactions: txs, meta: meta, sender_counts: sender_counts, next_seq: seq}
+  end
+
+  defp drop_keys(pool, keys) do
+    Enum.reduce(keys, pool, fn key, acc ->
+      case Map.pop(acc.meta, key) do
+        {nil, _} ->
+          %{acc | transactions: Map.delete(acc.transactions, key)}
+
+        {{from, _gp, _seq, _ts}, rest_meta} ->
+          sender_counts =
+            if from != nil do
+              case Map.get(acc.sender_counts, from, 0) do
+                c when c <= 1 -> Map.delete(acc.sender_counts, from)
+                c -> Map.put(acc.sender_counts, from, c - 1)
+              end
+            else
+              acc.sender_counts
+            end
+
+          %{
+            acc
+            | transactions: Map.delete(acc.transactions, key),
+              meta: rest_meta,
+              sender_counts: sender_counts
+          }
+      end
+    end)
+  end
+
+  defp evict_expired(pool, cutoff) do
+    expired =
+      for {key, {_from, _gp, _seq, ts}} <- pool.meta, ts < cutoff do
+        key
+      end
+
+    if expired == [], do: pool, else: drop_keys(pool, expired)
+  end
+
+  defp evict_lowest_fee(pool, new_gas_price) do
+    victim =
+      Enum.min_by(
+        pool.meta,
+        fn {_key, {_from, gp, seq, _ts}} -> {gp, seq} end,
+        fn -> nil end
+      )
+
+    case victim do
+      {victim_key, {_from, victim_gp, _seq, _ts}} when victim_gp < new_gas_price ->
+        {:ok, drop_keys(pool, [victim_key])}
+
+      _ ->
+        :full
+    end
   end
 
   @doc "Returns the optimal mining proposal"

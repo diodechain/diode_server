@@ -17,30 +17,51 @@ defmodule Network.Rpc do
   def handle_jsonrpc(rpcs, opts \\ [])
 
   def handle_jsonrpc(%{"_json" => rpcs}, opts) when is_list(rpcs) do
-    handle_jsonrpc(rpcs, opts)
+    if opts[:in_batch] do
+      {400,
+       %{
+         "jsonrpc" => "2.0",
+         "id" => nil,
+         "error" => %{"message" => "Nested batch requests are not allowed", "code" => -32600}
+       }}
+    else
+      handle_jsonrpc(rpcs, Keyword.put(opts, :in_batch, false))
+    end
   end
 
   def handle_jsonrpc([], _opts) do
     {400, %{"jsonrpc" => "2.0", "id" => nil, "error" => %{"message" => "Empty batch request"}}}
   end
 
-  def handle_jsonrpc(rpcs, _opts) when is_list(rpcs) and length(rpcs) > @max_batch_size do
-    {400,
-     %{
-       "jsonrpc" => "2.0",
-       "id" => nil,
-       "error" => %{"message" => "Batch request exceeds max size (#{@max_batch_size})"}
-     }}
-  end
-
   def handle_jsonrpc(rpcs, opts) when is_list(rpcs) do
-    body =
-      Enum.map(rpcs, fn rpc ->
-        {_status, body} = handle_jsonrpc(rpc, opts)
-        body
-      end)
+    cond do
+      opts[:in_batch] ->
+        {400,
+         %{
+           "jsonrpc" => "2.0",
+           "id" => nil,
+           "error" => %{"message" => "Nested batch requests are not allowed", "code" => -32600}
+         }}
 
-    {200, body}
+      length(rpcs) > @max_batch_size ->
+        {400,
+         %{
+           "jsonrpc" => "2.0",
+           "id" => nil,
+           "error" => %{"message" => "Batch request exceeds max size (#{@max_batch_size})"}
+         }}
+
+      true ->
+        item_opts = Keyword.put(opts, :in_batch, true)
+
+        body =
+          Enum.map(rpcs, fn rpc ->
+            {_status, body} = handle_jsonrpc(rpc, item_opts)
+            body
+          end)
+
+        {200, body}
+    end
   end
 
   def handle_jsonrpc(body_params, opts) when is_map(body_params) do
@@ -173,6 +194,12 @@ defmodule Network.Rpc do
               case Chain.Pool.add_transaction(tx, true) do
                 {:error, :pool_full} ->
                   result(nil, 503, %{"message" => "Transaction pool is full", "code" => -32005})
+
+                {:error, :sender_pool_full} ->
+                  result(nil, 429, %{
+                    "message" => "Sender transaction pool limit reached",
+                    "code" => -32005
+                  })
 
                 _tx ->
                   if Diode.dev_mode?() do
@@ -377,24 +404,16 @@ defmodule Network.Rpc do
         end
 
       "eth_getLogs" ->
-        case params do
-          [%{"blockHash" => block_hash}] when is_binary(block_hash) ->
+        case parse_get_logs_ref(params) do
+          {:ok, ref} ->
             try do
-              with_block(block_hash, &Block.logs/1)
+              with_block(ref, &Block.logs/1)
               |> result()
             catch
               :notfound -> result([])
             end
 
-          [%{"fromBlock" => block_ref}] when is_binary(block_ref) or is_integer(block_ref) ->
-            try do
-              with_block(block_ref, &Block.logs/1)
-              |> result()
-            catch
-              :notfound -> result([])
-            end
-
-          _ ->
+          :error ->
             result(nil, 400, %{"message" => "Invalid eth_getLogs params", "code" => -32602})
         end
 
@@ -642,13 +661,23 @@ defmodule Network.Rpc do
         wallet = Enum.find(Diode.wallets(), fn w -> Wallet.address!(w) == from end)
         tx = create_transaction(wallet, data, opts)
 
-        Chain.Pool.add_transaction(tx, true)
+        case Chain.Pool.add_transaction(tx, true) do
+          {:error, :pool_full} ->
+            result(nil, 503, %{"message" => "Transaction pool is full", "code" => -32005})
 
-        if Diode.dev_mode?() do
-          Chain.Worker.work()
+          {:error, :sender_pool_full} ->
+            result(nil, 429, %{
+              "message" => "Sender transaction pool limit reached",
+              "code" => -32005
+            })
+
+          _tx ->
+            if Diode.dev_mode?() do
+              Chain.Worker.work()
+            end
+
+            result(Chain.Transaction.hash(tx))
         end
-
-        result(Chain.Transaction.hash(tx))
 
       _ ->
         nil
@@ -698,6 +727,32 @@ defmodule Network.Rpc do
         nil
     end
   end
+
+  defp parse_get_logs_ref([%{"blockHash" => <<hash::binary-size(32)>>}]), do: {:ok, hash}
+
+  defp parse_get_logs_ref([%{"blockHash" => <<"0x", hex::binary-size(64)>>}]) do
+    case Base.decode16(hex, case: :mixed) do
+      {:ok, bin} -> {:ok, bin}
+      :error -> :error
+    end
+  end
+
+  defp parse_get_logs_ref([%{"fromBlock" => ref}]) when ref in ["latest", "earliest", "pending"],
+    do: {:ok, ref}
+
+  defp parse_get_logs_ref([%{"fromBlock" => n}]) when is_integer(n) and n >= 0, do: {:ok, n}
+
+  defp parse_get_logs_ref([%{"fromBlock" => <<hash::binary-size(32)>>}]), do: {:ok, hash}
+
+  defp parse_get_logs_ref([%{"fromBlock" => <<"0x", hex::binary>>}]) when byte_size(hex) > 0 do
+    case Base.decode16(hex, case: :mixed) do
+      {:ok, bin} when byte_size(bin) == 32 -> {:ok, bin}
+      {:ok, bin} -> {:ok, :binary.decode_unsigned(bin)}
+      :error -> :error
+    end
+  end
+
+  defp parse_get_logs_ref(_), do: :error
 
   defp get_account([address, ref]) do
     address = Base16.decode(address)

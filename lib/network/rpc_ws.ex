@@ -40,32 +40,14 @@ defmodule Network.RpcWs do
 
           {:reply, {:text, Poison.encode!(response)}, state}
 
+        list when is_list(list) ->
+          handle_ws_batch(message, list, state)
+
+        %{"_json" => list} when is_list(list) ->
+          handle_ws_batch(message, list, state)
+
         _other ->
-          inflight = Process.get(:rpc_inflight, %{})
-
-          if map_size(inflight) >= @max_inflight_rpcs do
-            resp =
-              Poison.encode!(%{
-                "jsonrpc" => "2.0",
-                "id" => if(is_map(message), do: message["id"], else: nil),
-                "error" => %{"message" => "Too many concurrent requests", "code" => -32005}
-              })
-
-            {:reply, {:text, resp}, state}
-          else
-            pid = self()
-
-            {_task_pid, ref} =
-              spawn_monitor(fn ->
-                {_status, response} =
-                  Network.Rpc.handle_jsonrpc(message, extra: {__MODULE__, :execute_rpc})
-
-                send(pid, {:reply, {:text, Poison.encode!(response)}})
-              end)
-
-            Process.put(:rpc_inflight, Map.put(inflight, ref, true))
-            {:ok, state}
-          end
+          dispatch_async_ws_rpc(message, state)
       end
     else
       _ ->
@@ -80,6 +62,9 @@ defmodule Network.RpcWs do
           ["newHeads", %{"includeTransactions" => includeTransactions}]
           when is_boolean(includeTransactions) ->
             subscribe({:block, includeTransactions})
+
+          ["newHeads", %{"includeTransactions" => _invalid}] ->
+            {nil, 400, %{"message" => "Invalid eth_subscribe params", "code" => -32602}}
 
           ["newHeads" | _] ->
             subscribe({:block, false})
@@ -108,6 +93,55 @@ defmodule Network.RpcWs do
 
       _ ->
         nil
+    end
+  end
+
+  defp handle_ws_batch(message, list, state) do
+    if Enum.any?(list, fn
+         %{"method" => m} when m in ["eth_subscribe", "eth_unsubscribe"] -> true
+         _ -> false
+       end) do
+      resp =
+        Poison.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => nil,
+          "error" => %{
+            "message" => "Subscriptions cannot be batched",
+            "code" => -32600
+          }
+        })
+
+      {:reply, {:text, resp}, state}
+    else
+      dispatch_async_ws_rpc(message, state)
+    end
+  end
+
+  defp dispatch_async_ws_rpc(message, state) do
+    inflight = Process.get(:rpc_inflight, %{})
+
+    if map_size(inflight) >= @max_inflight_rpcs do
+      resp =
+        Poison.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => if(is_map(message), do: message["id"], else: nil),
+          "error" => %{"message" => "Too many concurrent requests", "code" => -32005}
+        })
+
+      {:reply, {:text, resp}, state}
+    else
+      pid = self()
+
+      {_task_pid, ref} =
+        spawn_monitor(fn ->
+          {_status, response} =
+            Network.Rpc.handle_jsonrpc(message, extra: {__MODULE__, :execute_rpc})
+
+          send(pid, {:reply, {:text, Poison.encode!(response)}})
+        end)
+
+      Process.put(:rpc_inflight, Map.put(inflight, ref, true))
+      {:ok, state}
     end
   end
 

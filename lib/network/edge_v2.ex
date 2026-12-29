@@ -64,11 +64,15 @@ defmodule Network.EdgeV2 do
       when is_binary(last_block) and
              is_binary(window_size) ->
         window_size = to_num(window_size)
+        last_block = to_num(last_block)
 
         if window_size < 1 or window_size > @max_blockquick_window do
           error(400, "invalid window_size")
         else
-          get_blockquick_seq(to_num(last_block), window_size)
+          # Ensure requested block exists before recursing in get_blockquick_window
+          block_header(last_block)
+
+          get_blockquick_seq(last_block, window_size)
           |> response()
         end
 
@@ -192,6 +196,9 @@ defmodule Network.EdgeV2 do
             {:error, :pool_full} ->
               error(503, "Transaction pool is full")
 
+            {:error, :sender_pool_full} ->
+              error(429, "Sender transaction pool limit reached")
+
             _tx ->
               if Diode.dev_mode?() do
                 Chain.Worker.work()
@@ -247,21 +254,30 @@ defmodule Network.EdgeV2 do
     |> truncate()
   end
 
+  def get_blockquick_window(last_block, window_size)
+      when last_block < 0 or window_size <= 0 do
+    []
+  end
+
   def get_blockquick_window(last_block, window_size) do
-    hash = Chain.blockhash(last_block)
+    case Chain.blockhash(last_block) do
+      nil ->
+        []
 
-    window =
-      Chain.Block.blockquick_window(hash)
-      |> Enum.reverse()
-      |> Enum.take(window_size)
+      hash ->
+        window =
+          Chain.Block.blockquick_window(hash)
+          |> Enum.reverse()
+          |> Enum.take(window_size)
 
-    len = length(window)
+        len = length(window)
 
-    if len < window_size do
-      next_block = last_block - len
-      window ++ get_blockquick_window(next_block, window_size - len)
-    else
-      window
+        if len > 0 and len < window_size do
+          next_block = last_block - len
+          window ++ get_blockquick_window(next_block, window_size - len)
+        else
+          window
+        end
     end
   end
 

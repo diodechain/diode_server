@@ -145,7 +145,7 @@ defmodule Network.PeerHandler do
             msg = decode(msg)
 
             case msg do
-              [@hello | _] ->
+              [@hello, _server, _genesis_hash] ->
                 handle_msg(msg, state)
 
               _ ->
@@ -268,9 +268,16 @@ defmodule Network.PeerHandler do
   end
 
   defp handle_msg([@publish, %Chain.Transaction{} = tx], state) do
-    if Chain.Transaction.valid?(tx) and Chain.Transaction.valid_chain_id?(tx) do
-      Chain.Pool.add_transaction(tx)
-      {[@response, @publish, "ok"], state}
+    within_gap? =
+      Chain.Transaction.valid?(tx) and
+        Chain.Transaction.valid_chain_id?(tx) and
+        Chain.with_peak_state(fn peak_state -> Chain.Pool.within_nonce_gap?(tx, peak_state) end)
+
+    if within_gap? do
+      case Chain.Pool.add_transaction(tx) do
+        {:error, _reason} -> {[@response, @publish, "error"], state}
+        _tx -> {[@response, @publish, "ok"], state}
+      end
     else
       {[@response, @publish, "error"], state}
     end
@@ -330,45 +337,46 @@ defmodule Network.PeerHandler do
   end
 
   defp handle_msg([@response, @publish, "missing_parent", parent_hash], state) do
-    # if there is a missing parent we're batching 65k blocks at once
-    parents =
-      Enum.reduce_while(Chain.blocks(parent_hash), [], fn block, blocks ->
-        block = Block.export(block)
+    if :queue.is_empty(state.calls) do
+      log(state, "ignoring unsolicited missing_parent response")
+      {:noreply, state}
+    else
+      # if there is a missing parent we're batching 65k blocks at once
+      parents =
+        Enum.reduce_while(Chain.blocks(parent_hash), [], fn block, blocks ->
+          block = Block.export(block)
 
-        if Chain.Block.miner_signature_valid?(block) do
-          next = [block | blocks]
+          if Chain.Block.miner_signature_valid?(block) do
+            next = [block | blocks]
 
-          if byte_size(:erlang.term_to_binary(next)) > 260_000 do
-            {:halt, next}
+            if byte_size(:erlang.term_to_binary(next)) > 260_000 do
+              {:halt, next}
+            else
+              {:cont, next}
+            end
           else
-            {:cont, next}
+            {:cont, blocks}
           end
-        else
-          {:cont, blocks}
-        end
-      end)
-      |> Enum.reverse()
+        end)
+        |> Enum.reverse()
 
-    case parents do
-      [] ->
-        # Responding to initial call, removing it from the stack
-        # e.g. from kademlia.ex `GenServer.cast(pid, {:rpc, msg})`
-        err = :io_lib.format("missing_parent ~p but there is no such parent", [parent_hash])
-        :io.format("~s~n", [err])
-        respond(state, err)
+      case parents do
+        [] ->
+          err = :io_lib.format("missing_parent ~p but there is no such parent", [parent_hash])
+          :io.format("~s~n", [err])
+          respond(state, err)
 
-      _other ->
-        # Creating a second round to finish this, need to
-        # retop the last call
-        case :queue.out(state.calls) do
-          {{:value, call}, calls} ->
-            calls = :queue.in(call, calls)
-            ssl_send(%{state | calls: calls}, [@publish, parents])
+        _other ->
+          case :queue.out(state.calls) do
+            {{:value, call}, calls} ->
+              calls = :queue.in(call, calls)
+              ssl_send(%{state | calls: calls}, [@publish, parents])
 
-          {:empty, _calls} ->
-            log(state, "ignoring unsolicited missing_parent response")
-            {:noreply, state}
-        end
+            {:empty, _calls} ->
+              log(state, "ignoring unsolicited missing_parent response")
+              {:noreply, state}
+          end
+      end
     end
   end
 

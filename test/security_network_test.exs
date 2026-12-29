@@ -12,7 +12,12 @@ defmodule SecurityNetworkTest do
     TestHelper.reset()
   end
 
-  test "Rpc.handle_jsonrpc rejects empty and oversized batches" do
+  setup do
+    Chain.Pool.flush()
+    :ok
+  end
+
+  test "Rpc.handle_jsonrpc rejects empty, oversized, and nested batches" do
     assert {400, %{"error" => %{"message" => msg}}} = Rpc.handle_jsonrpc([])
     assert msg =~ "Empty batch"
 
@@ -20,11 +25,31 @@ defmodule SecurityNetworkTest do
     assert {400, %{"error" => %{"message" => msg2}}} = Rpc.handle_jsonrpc(big)
     assert msg2 =~ "exceeds max size"
 
+    nested =
+      List.duplicate(
+        List.duplicate(%{"method" => "eth_blockNumber", "params" => [], "id" => 1}, 10),
+        2
+      )
+
+    assert {200, [%{"error" => %{"code" => -32600, "message" => nested_msg}} | _]} =
+             Rpc.handle_jsonrpc(nested)
+
+    assert nested_msg =~ "Nested batch"
+
+    nested_json = [
+      %{"_json" => [%{"method" => "eth_blockNumber", "params" => [], "id" => 1}]}
+    ]
+
+    assert {200, [%{"error" => %{"code" => -32600, "message" => nested_msg2}}]} =
+             Rpc.handle_jsonrpc(nested_json)
+
+    assert nested_msg2 =~ "Nested batch"
+
     small = List.duplicate(%{"method" => "eth_blockNumber", "params" => [], "id" => 1}, 2)
     assert {200, [_, _]} = Rpc.handle_jsonrpc(small)
   end
 
-  test "eth_getLogs handles blockHash and malformed params without crashing" do
+  test "eth_getLogs handles blockHash, short hex, invalid hex, and malformed params safely" do
     block_hash = Chain.blockhash(0) |> Base16.encode()
 
     assert {200, %{"result" => logs}} =
@@ -36,41 +61,105 @@ defmodule SecurityNetworkTest do
 
     assert is_list(logs)
 
-    assert {400, %{"code" => -32602}} =
-             Rpc.handle_jsonrpc(%{
-               "method" => "eth_getLogs",
-               "params" => [%{"badKey" => 1}],
-               "id" => 2
-             })
+    for bad <- [
+          %{"badKey" => 1},
+          %{"blockHash" => "invalid"},
+          %{"blockHash" => ""},
+          %{"blockHash" => "0x123"},
+          %{"blockHash" => "0x" <> String.duplicate("z", 64)},
+          %{"blockHash" => "0x" <> String.duplicate("a", 66)},
+          %{"fromBlock" => "invalid"},
+          %{"fromBlock" => "0xzz"}
+        ] do
+      assert {400, %{"code" => -32602}} =
+               Rpc.handle_jsonrpc(%{
+                 "method" => "eth_getLogs",
+                 "params" => [bad],
+                 "id" => 2
+               })
+    end
   end
 
-  test "eth_sendRawTransaction rejects extreme nonce_too_high spam" do
+  test "eth_sendRawTransaction enforces nonce gap boundary (64 ok, 65 rejected)" do
     wallet = Wallet.new()
     [to] = Diode.wallets() |> Enum.take(1)
 
-    spam_tx =
+    ok_tx =
       Rpc.create_transaction(wallet, <<>>, %{
         "value" => 0,
-        "nonce" => 1_000_000,
+        "nonce" => 64,
         "to" => Wallet.address!(to),
         "gasPrice" => 0
       })
 
-    hex = spam_tx |> Transaction.to_rlp() |> Rlp.encode!() |> Base16.encode()
-    spam_hash = Transaction.hash(spam_tx)
+    ok_hex = ok_tx |> Transaction.to_rlp() |> Rlp.encode!() |> Base16.encode()
+
+    assert {200, %{"result" => _}} =
+             Rpc.handle_jsonrpc(%{
+               "method" => "eth_sendRawTransaction",
+               "params" => [ok_hex],
+               "id" => 1
+             })
+
+    bad_tx =
+      Rpc.create_transaction(wallet, <<>>, %{
+        "value" => 0,
+        "nonce" => 65,
+        "to" => Wallet.address!(to),
+        "gasPrice" => 0
+      })
+
+    bad_hex = bad_tx |> Transaction.to_rlp() |> Rlp.encode!() |> Base16.encode()
+    bad_hash = Transaction.hash(bad_tx)
 
     assert {400, %{"code" => -32001, "message" => msg}} =
              Rpc.handle_jsonrpc(%{
                "method" => "eth_sendRawTransaction",
-               "params" => [hex],
-               "id" => 1
+               "params" => [bad_hex],
+               "id" => 2
              })
 
     assert msg =~ "nonce gap too large"
-    refute Enum.any?(Chain.Pool.transactions(), fn tx -> Transaction.hash(tx) == spam_hash end)
+    refute Enum.any?(Chain.Pool.transactions(), fn tx -> Transaction.hash(tx) == bad_hash end)
   end
 
-  test "EdgeV2 bounds getblockquick window_size and getaccountvalues key count" do
+  test "Chain.Pool enforces per-sender cap and higher-fee eviction" do
+    wallet = Wallet.new()
+    priv = Wallet.privkey!(wallet)
+    to = Wallet.address!(Wallet.new())
+
+    for n <- 0..63 do
+      tx =
+        %Transaction{
+          chain_id: Diode.chain_id(),
+          nonce: n,
+          gasPrice: 0,
+          gasLimit: 21_000,
+          to: to,
+          value: 0,
+          data: <<>>
+        }
+        |> Transaction.sign(priv)
+
+      assert %Transaction{} = Chain.Pool.add_transaction(tx, false)
+    end
+
+    overflow =
+      %Transaction{
+        chain_id: Diode.chain_id(),
+        nonce: 64,
+        gasPrice: 0,
+        gasLimit: 21_000,
+        to: to,
+        value: 0,
+        data: <<>>
+      }
+      |> Transaction.sign(priv)
+
+    assert {:error, :sender_pool_full} = Chain.Pool.add_transaction(overflow, false)
+  end
+
+  test "EdgeV2 bounds window_size, keys, nonce gap, and avoids infinite recursion" do
     assert ["error", 400, "invalid window_size"] =
              EdgeV2.handle_rpc(["getblockquick", <<1>>, <<10_000::unsigned-size(16)>>])
 
@@ -81,9 +170,17 @@ defmodule SecurityNetworkTest do
 
     assert ["error", 400, "too many keys"] =
              EdgeV2.handle_rpc(["getaccountvalues", <<0>>, <<0::160>> | too_many_keys])
-  end
 
-  test "EdgeV2 sendtransaction rejects extreme nonce_too_high spam" do
+    # Non-existent block in getblockquick2 must throw :notfound instead of looping forever
+    assert :notfound ==
+             catch_throw(
+               EdgeV2.handle_rpc(["getblockquick2", <<999_999::unsigned-size(32)>>, <<1>>])
+             )
+
+    # last_block < window_size terminates cleanly
+    assert is_list(EdgeV2.get_blockquick_window(1, 5))
+
+    # sendtransaction rejects extreme nonce gap
     wallet = Wallet.new()
     [to] = Diode.wallets() |> Enum.take(1)
 
@@ -100,9 +197,25 @@ defmodule SecurityNetworkTest do
     assert msg =~ "nonce gap too large"
   end
 
-  test "RpcWs validates subscribe/unsubscribe params and caps subscriptions" do
+  test "RpcWs validates subscribe/unsubscribe params, rejects batched subscribe, and caps subs" do
     assert {nil, 400, %{"code" => -32602}} = RpcWs.execute_rpc("eth_subscribe", ["bogus"], [])
+
+    assert {nil, 400, %{"code" => -32602}} =
+             RpcWs.execute_rpc(
+               "eth_subscribe",
+               ["newHeads", %{"includeTransactions" => "yes"}],
+               []
+             )
+
     assert {nil, 400, %{"code" => -32602}} = RpcWs.execute_rpc("eth_unsubscribe", [], [])
+
+    batched_sub =
+      Poison.encode!([
+        %{"jsonrpc" => "2.0", "id" => 1, "method" => "eth_subscribe", "params" => ["syncing"]}
+      ])
+
+    assert {:reply, {:text, reply}, _state} = RpcWs.websocket_handle({:text, batched_sub}, %{})
+    assert reply =~ "Subscriptions cannot be batched"
 
     ids =
       for _ <- 1..64 do
@@ -115,9 +228,29 @@ defmodule SecurityNetworkTest do
     Enum.each(ids, fn id ->
       assert {true, 200, nil} = RpcWs.execute_rpc("eth_unsubscribe", [id], [])
     end)
+
+    # Inflight cap + :DOWN cleanup
+    fake_refs = for i <- 1..16, into: %{}, do: {make_ref(), i}
+    Process.put(:rpc_inflight, fake_refs)
+
+    req =
+      Poison.encode!(%{
+        "jsonrpc" => "2.0",
+        "id" => 9,
+        "method" => "eth_blockNumber",
+        "params" => []
+      })
+
+    assert {:reply, {:text, busy_reply}, _state} = RpcWs.websocket_handle({:text, req}, %{})
+    assert busy_reply =~ "Too many concurrent requests"
+
+    [one_ref | _] = Map.keys(fake_refs)
+    assert {:ok, %{}} = RpcWs.websocket_info({:DOWN, one_ref, :process, self(), :normal}, %{})
+    assert map_size(Process.get(:rpc_inflight)) == 15
+    Process.delete(:rpc_inflight)
   end
 
-  test "RpcHttp /status honors optional STATUS_TOKEN for non-local requests" do
+  test "RpcHttp /status honors STATUS_TOKEN with Authorization CORS header" do
     prev = System.get_env("STATUS_TOKEN")
 
     on_exit(fn ->
@@ -125,6 +258,11 @@ defmodule SecurityNetworkTest do
     end)
 
     System.delete_env("STATUS_TOKEN")
+
+    c0 = conn(:options, "/status") |> RpcHttp.call([])
+    assert c0.status == 204
+    [allow_headers] = Plug.Conn.get_resp_header(c0, "access-control-allow-headers")
+    assert allow_headers =~ "Authorization"
 
     c1 = conn(:get, "/status") |> Map.put(:remote_ip, {203, 0, 113, 10}) |> RpcHttp.call([])
     assert c1.status == 200
@@ -144,5 +282,23 @@ defmodule SecurityNetworkTest do
 
     c4 = conn(:get, "/status") |> Map.put(:remote_ip, {127, 0, 0, 1}) |> RpcHttp.call([])
     assert c4.status == 200
+  end
+
+  test "PeerHandler disconnects on malformed hello frames" do
+    # Connect directly over TLS using node's own cert to PeerHandler on localhost
+    ssl_opts = Network.Server.default_ssl_options(role: :client) |> Keyword.put(:packet, 4)
+    {:ok, sock} = :ssl.connect(~c"127.0.0.1", Diode.peer_port(), ssl_opts, 5_000)
+
+    # First frame sent by server is :hello; reply with malformed [:hello]
+    assert :ok = :ssl.send(sock, BertInt.encode!([:hello]))
+
+    # Drain server hello and expect remote close
+    closed =
+      Stream.repeatedly(fn -> :ssl.recv(sock, 0, 2_000) end)
+      |> Enum.take(5)
+      |> Enum.any?(fn res -> res == {:error, :closed} end)
+
+    :ssl.close(sock)
+    assert closed
   end
 end
