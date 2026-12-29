@@ -67,7 +67,13 @@ public:
     void destroy_item(T* item) {
         std::lock_guard<std::recursive_mutex> lock(mtx);
         item->~T();
-        m_backbuffer.push_back(new (item) T(m_tree));
+        new (item) T(m_tree);
+        try {
+            m_backbuffer.push_back(item);
+        } catch (...) {
+            // Never throw out of destructors; item stays validly constructed
+            // in m_stripes and will be destroyed by ~PreAllocator().
+        }
     }
 };
 
