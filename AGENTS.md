@@ -7,7 +7,7 @@ C/C++ components. The single service is the node itself, which exposes an
 Ethereum-compatible JSON-RPC endpoint plus the Diode PEER/EDGE protocols.
 
 ### Toolchain
-- Managed by `asdf` per `.tool-versions` (Erlang `28.4.2`, Elixir `1.19.5`).
+- Managed by `asdf` per `.tool-versions` (Erlang `29.0.5`, Elixir `1.20.4-otp-29`).
   asdf is initialized from `~/.bashrc`, so `mix`/`iex`/`erl` are on `PATH` in
   interactive shells; the asdf shims also work directly via
   `~/.asdf/shims`. Non-interactive scripts can `. "$HOME/.asdf/asdf.sh"` first

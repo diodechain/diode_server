@@ -355,7 +355,7 @@ defmodule BertInt do
       raise ArgumentError, "truncated zstd frame header"
     end
 
-    <<_::binary-size(skip), raw_fcs::binary-size(fcs_bytes), blocks::binary>> = rest
+    <<_::binary-size(^skip), raw_fcs::binary-size(^fcs_bytes), blocks::binary>> = rest
 
     content_size =
       if fcs_bytes == 0 do
@@ -418,7 +418,7 @@ defmodule BertInt do
       raise ArgumentError, "truncated zstd block"
     end
 
-    <<_::binary-size(payload_bytes), next::binary>> = rest
+    <<_::binary-size(^payload_bytes), next::binary>> = rest
 
     if last_block == 1 do
       expected_trailer = if checksum_flag == 1, do: 4, else: 0

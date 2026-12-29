@@ -1,7 +1,7 @@
 # Diode Server
 # Copyright 2021-2024 Diode
 # Licensed under the Diode License, Version 1.1
-FROM elixir:1.19.5
+FROM elixir:1.20.4-otp-29
 
 RUN apt-get update && apt-get install -y libboost-dev libboost-system-dev
 

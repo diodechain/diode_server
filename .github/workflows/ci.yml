@@ -10,12 +10,12 @@ jobs:
       run: sudo apt-get install -y libboost-dev
 
     - name: Setup elixir
-      uses: erlef/setup-elixir@v1
+      uses: erlef/setup-beam@v1
       with:
-        otp-version: 28.4.2
-        elixir-version: 1.19.5
+        otp-version: "29.0.5"
+        elixir-version: "1.20.4-otp-29"
 
-    - uses: actions/checkout@v1
+    - uses: actions/checkout@v4
     - run: |
         mix local.hex --force
         mix local.rebar --force
@@ -32,12 +32,12 @@ jobs:
       run: sudo apt-get install -y libboost-dev
 
     - name: Setup elixir
-      uses: erlef/setup-elixir@v1
+      uses: erlef/setup-beam@v1
       with:
-        otp-version: 28.4.2
-        elixir-version: 1.19.5
+        otp-version: "29.0.5"
+        elixir-version: "1.20.4-otp-29"
 
-    - uses: actions/checkout@v1
+    - uses: actions/checkout@v4
     - run: |
         mix local.hex --force
         mix local.rebar --force

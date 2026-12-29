@@ -1,7 +1,6 @@
 defmodule BlockProcess do
   alias Model.ChainSql
   alias Chain.Block
-  require Logger
 
   use GenServer
   defstruct []

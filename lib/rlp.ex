@@ -88,25 +88,25 @@ defmodule Rlp do
 
   defp do_decode!(<<head::unsigned-size(8), rest::binary>>) when head <= 0xB7 do
     size = head - 0x80
-    <<item::binary-size(size), rest::binary>> = rest
+    <<item::binary-size(^size), rest::binary>> = rest
     {item, rest}
   end
 
   defp do_decode!(<<head::unsigned-size(8), rest::binary>>) when head <= 0xBF do
     length_size = (head - 0xB7) * 8
-    <<size::unsigned-size(length_size), item::binary-size(size), rest::binary>> = rest
+    <<size::unsigned-size(^length_size), item::binary-size(size), rest::binary>> = rest
     {item, rest}
   end
 
   defp do_decode!(<<head::unsigned-size(8), rest::binary>>) when head <= 0xF7 do
     size = head - 0xC0
-    <<list::binary-size(size), rest::binary>> = rest
+    <<list::binary-size(^size), rest::binary>> = rest
     {do_decode_list!([], list), rest}
   end
 
   defp do_decode!(<<head::unsigned-size(8), rest::binary>>) when head <= 0xFF do
     length_size = (head - 0xF7) * 8
-    <<size::unsigned-size(length_size), list::binary-size(size), rest::binary>> = rest
+    <<size::unsigned-size(^length_size), list::binary-size(size), rest::binary>> = rest
     {do_decode_list!([], list), rest}
   end
 
