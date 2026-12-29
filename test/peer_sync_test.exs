@@ -82,7 +82,27 @@ defmodule PeerSyncTest do
   end
 
   test "peer publish batch does not sleep when another process holds :active_sync" do
-    # Hold :active_sync in a separate process
+    {port, server_pid} = start_loopback_peer_server()
+
+    on_exit(fn ->
+      Process.exit(server_pid, :kill)
+    end)
+
+    sock = loopback_peer_connect(port)
+    on_exit(fn -> :ssl.close(sock) end)
+
+    # Handshake and reply ok to initial publish_peak
+    recv_hello!(sock)
+    _recv_peak = recv_msg!(sock)
+    :ok = :ssl.send(sock, BertInt.encode!([:response, :publish, "ok"], 1))
+
+    # First batch seeds state.blocks with len > 10 (500 - 450 = 50)
+    peak = make_block(500, :crypto.hash(:sha256, "t_500"), :crypto.hash(:sha256, "t_499"))
+    older = make_block(450, :crypto.hash(:sha256, "t_450"), :crypto.hash(:sha256, "t_449"))
+    :ok = :ssl.send(sock, BertInt.encode!([:publish, [peak, older]], 1))
+    assert [:response, :publish, "missing_parent", _] = recv_msg!(sock)
+
+    # Release :active_sync from server if it registered it, then hold externally
     holder =
       spawn(fn ->
         Process.register(self(), :active_sync)
@@ -94,47 +114,22 @@ defmodule PeerSyncTest do
       Process.sleep(10)
     end)
 
-    wait_until_registered = fn ->
-      Stream.repeatedly(fn ->
-        if Process.whereis(:active_sync) == holder,
-          do: :ok,
-          else:
-            (
-              Process.sleep(5)
-              :wait
-            )
-      end)
-      |> Enum.find(&(&1 == :ok))
-    end
+    wait_until(fn -> Process.whereis(:active_sync) == holder end)
 
-    wait_until_registered.()
+    [peer_pid] = Map.values(Network.Server.get_connections(:"peer_sync_test_srv_#{port}"))
+    blocks_before = :sys.get_state(peer_pid).blocks
 
-    {port, server_pid} = start_loopback_peer_server()
-
-    on_exit(fn ->
-      Process.exit(server_pid, :kill)
-    end)
-
-    sock = loopback_peer_connect(port)
-    on_exit(fn -> :ssl.close(sock) end)
-
-    # Handshake
-    recv_hello!(sock)
-    _recv_peak = recv_msg!(sock)
-
-    peak = make_block(500, :crypto.hash(:sha256, "t_500"), :crypto.hash(:sha256, "t_499"))
-    older = make_block(450, :crypto.hash(:sha256, "t_450"), :crypto.hash(:sha256, "t_449"))
-    batch = [peak, older]
-
+    # Second batch with state.blocks populated (len > 10) must take the active? == false
+    # fast path immediately without sleeping 30s or mutating state.blocks
+    even_older = make_block(400, :crypto.hash(:sha256, "t_400"), :crypto.hash(:sha256, "t_399"))
     t0 = System.monotonic_time(:millisecond)
-    :ok = :ssl.send(sock, BertInt.encode!([:publish, batch], 1))
+    :ok = :ssl.send(sock, BertInt.encode!([:publish, [even_older]], 1))
     reply = recv_msg!(sock)
     elapsed = System.monotonic_time(:millisecond) - t0
 
-    # Must respond immediately (previously slept 30,000ms inside PeerHandler)
     assert elapsed < 2_000
-    assert is_list(reply)
-    assert hd(reply) == :response
+    assert reply == [:response, :publish, "ok"]
+    assert :sys.get_state(peer_pid).blocks == blocks_before
   end
 
   test "publish batch ending with invalid-signature block still requests missing_parent" do
@@ -161,7 +156,134 @@ defmodule PeerSyncTest do
     assert [:response, :publish, "missing_parent", ^expected_parent] = recv_msg!(sock)
   end
 
-  test "unsolicited missing_parent does not crash PeerHandler" do
+  test "unsolicited missing_parent does not crash PeerHandler when calls queue is empty" do
+    {port, server_pid} = start_loopback_peer_server()
+
+    on_exit(fn ->
+      Process.exit(server_pid, :kill)
+    end)
+
+    sock = loopback_peer_connect(port)
+    on_exit(fn -> :ssl.close(sock) end)
+
+    recv_hello!(sock)
+    _recv_peak = recv_msg!(sock)
+    # Drain server's publish_peak call so state.calls is guaranteed empty
+    :ok = :ssl.send(sock, BertInt.encode!([:response, :publish, "ok"], 1))
+
+    [peer_pid] = Map.values(Network.Server.get_connections(:"peer_sync_test_srv_#{port}"))
+    wait_until(fn -> :queue.is_empty(:sys.get_state(peer_pid).calls) end)
+
+    # Send unsolicited missing_parent with an empty calls queue
+    :ok =
+      :ssl.send(
+        sock,
+        BertInt.encode!([:response, :publish, "missing_parent", Chain.genesis_hash()], 1)
+      )
+
+    # Connection stays alive and replies [:response, :ping, :pong]
+    :ok = :ssl.send(sock, BertInt.encode!([:ping], 1))
+    assert recv_msg!(sock) == [:response, :ping, :pong]
+  end
+
+  test "F1: missing_parent preserves FIFO ordering for pipelined RPC calls" do
+    {port, server_pid} = start_loopback_peer_server()
+
+    on_exit(fn ->
+      Process.exit(server_pid, :kill)
+    end)
+
+    sock = loopback_peer_connect(port)
+    on_exit(fn -> :ssl.close(sock) end)
+
+    recv_hello!(sock)
+    _recv_peak = recv_msg!(sock)
+    :ok = :ssl.send(sock, BertInt.encode!([:response, :publish, "ok"], 1))
+
+    [peer_pid] = Map.values(Network.Server.get_connections(:"peer_sync_test_srv_#{port}"))
+    wait_until(fn -> :queue.is_empty(:sys.get_state(peer_pid).calls) end)
+
+    # Ensure we have a block >= 1 (valid miner signature) so missing_parent sends a batch
+    parent_blk =
+      case Chain.with_peak(& &1) do
+        b when b.header.number >= 1 ->
+          b
+
+        _ ->
+          Chain.Worker.work()
+          Chain.with_peak(& &1)
+      end
+
+    # 1. Server sends publish (from = nil); use list form to bypass last_publish dedup
+    GenServer.cast(peer_pid, {:rpc, [:publish, [Block.export(parent_blk)]]})
+    assert [:publish, _] = recv_msg!(sock)
+
+    # 2. Pipeline a synchronous :ping call behind publish
+    ping_task = Task.async(fn -> GenServer.call(peer_pid, {:rpc, [:ping]}, 5_000) end)
+    assert [:ping] = recv_msg!(sock)
+
+    # 3. Respond with missing_parent for publish -> server retries publish AFTER :ping on wire
+    :ok =
+      :ssl.send(
+        sock,
+        BertInt.encode!([:response, :publish, "missing_parent", Block.hash(parent_blk)], 1)
+      )
+
+    # Drain retried publish batch
+    assert [:publish, _parents] = recv_msg!(sock)
+
+    # 4. Wire responses arrive strictly FIFO: pong for :ping first, then ok for retried publish
+    :ok = :ssl.send(sock, BertInt.encode!([:response, :ping, :pong], 1))
+    :ok = :ssl.send(sock, BertInt.encode!([:response, :publish, "ok"], 1))
+
+    assert Task.await(ping_task, 5_000) == [:pong]
+  end
+
+  test "F2: handle_info(:DOWN) clears :active_sync when sync job is killed abnormally" do
+    me = self()
+    true = Process.register(me, :active_sync)
+
+    on_exit(fn ->
+      if Process.whereis(:active_sync) == me do
+        Process.unregister(:active_sync)
+      end
+    end)
+
+    {job_pid, ref} = spawn_monitor(fn -> receive do: (:never -> :ok) end)
+
+    state = %{
+      blocks: %{peak: :dummy, oldest: :dummy},
+      job: {job_pid, ref},
+      random_blocks: 0,
+      node_id: <<1::160>>,
+      node_address: {127, 0, 0, 1}
+    }
+
+    Process.exit(job_pid, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^job_pid, :killed}, 1_000
+
+    assert {:noreply, next} =
+             PeerHandler.handle_info({:DOWN, ref, :process, job_pid, :killed}, state)
+
+    assert next.job == nil
+    assert Process.whereis(:active_sync) == nil
+  end
+
+  test "F4: batch ending on a known-parent block does not emit wasted missing_parent when job is busy" do
+    # Occupy :active_sync_job so do_handle_block defers without starting a job
+    job_holder =
+      spawn(fn ->
+        Process.register(self(), :active_sync_job)
+        receive do: (:release -> :ok)
+      end)
+
+    on_exit(fn ->
+      send(job_holder, :release)
+      Process.sleep(10)
+    end)
+
+    wait_until(fn -> Process.whereis(:active_sync_job) == job_holder end)
+
     {port, server_pid} = start_loopback_peer_server()
 
     on_exit(fn ->
@@ -174,16 +296,23 @@ defmodule PeerSyncTest do
     recv_hello!(sock)
     _recv_peak = recv_msg!(sock)
 
-    # Send missing_parent for an existing block (genesis) with an empty calls queue
-    :ok =
-      :ssl.send(
-        sock,
-        BertInt.encode!([:response, :publish, "missing_parent", Chain.genesis_hash()], 1)
-      )
+    b10 = make_block(10, :crypto.hash(:sha256, "kp_10"), :crypto.hash(:sha256, "kp_9"))
+    b1_known_parent = make_block(1, :crypto.hash(:sha256, "kp_1"), Chain.genesis_hash())
 
-    # Connection stays alive and still serves ping
-    :ok = :ssl.send(sock, BertInt.encode!([:ping], 1))
-    assert recv_msg!(sock) != nil
+    :ok = :ssl.send(sock, BertInt.encode!([:publish, [b10, b1_known_parent]], 1))
+    assert recv_msg!(sock) == [:response, :publish, "ok"]
+  end
+
+  defp wait_until(fun) do
+    Stream.repeatedly(fn ->
+      if fun.() do
+        :ok
+      else
+        Process.sleep(5)
+        :wait
+      end
+    end)
+    |> Enum.find(&(&1 == :ok))
   end
 
   defp start_loopback_peer_server do

@@ -209,6 +209,7 @@ defmodule Network.PeerHandler do
   def handle_info({:DOWN, ref, :process, pid, reason}, state = %{job: {pid, ref}}) do
     if reason != :normal do
       log(state, "sync job exited abnormally: #{inspect(reason)}")
+      release_active_sync(self())
     end
 
     {:noreply, %{state | job: nil}}
@@ -326,19 +327,30 @@ defmodule Network.PeerHandler do
       # Actual syncing
       prev_oldest = get_in(state, [:blocks, :oldest])
 
-      Enum.reduce_while(blocks, {"ok", state}, fn block, {_, state} ->
+      Enum.reduce_while(blocks, {"ok", state, false}, fn block, {_, state, hit_known?} ->
         case handle_msg([@publish, block], state) do
-          {response, state} -> {:cont, {response, state}}
-          other -> {:halt, other}
+          {response, state} ->
+            known? =
+              hit_known? or
+                (is_struct(block, Chain.Block) and
+                   Chain.Block.miner_signature_valid?(block) and
+                   not Chain.block_by_hash?(Chain.Block.hash(block)) and
+                   Chain.block_by_hash?(Chain.Block.parent_hash(block)))
+
+            {:cont, {response, state, known?}}
+
+          other ->
+            {:halt, other}
         end
       end)
       |> case do
-        {response, state} ->
+        {response, state, hit_known?} ->
           cond do
             state.blocks == nil or state.blocks.oldest == prev_oldest ->
               {[@response, @publish, "ok"], state}
 
-            match?([@response, @publish, "missing_parent", _], response) or state.job != nil ->
+            match?([@response, @publish, "missing_parent", _], response) or state.job != nil or
+                hit_known? ->
               {response, state}
 
             not Chain.block_by_hash?(Block.parent_hash(state.blocks.oldest)) ->
@@ -387,11 +399,11 @@ defmodule Network.PeerHandler do
         respond(state, err)
 
       _other ->
-        # Keep the pending call at the front of the queue so responses stay paired
-        # with their original callers.
+        # Re-queue at the tail to match the strictly FIFO TLS wire protocol:
+        # any entries remaining in `rest` were already sent before `parents`.
         calls =
           case :queue.out(state.calls) do
-            {{:value, call}, rest} -> :queue.in_r(call, rest)
+            {{:value, call}, rest} -> :queue.in(call, rest)
             {:empty, rest} -> rest
           end
 
@@ -514,19 +526,18 @@ defmodule Network.PeerHandler do
 
       job =
         spawn_monitor(fn ->
-          Process.register(self(), :active_sync_job)
-          count = Model.SyncSql.count(blocks)
-          validate_fast? = count > 100
-          log(state, "Importing #{count} blocks fastmode=#{validate_fast?}")
-
           ret =
             try do
+              Process.register(self(), :active_sync_job)
+              count = Model.SyncSql.count(blocks)
+              validate_fast? = count > 100
+              log(state, "Importing #{count} blocks fastmode=#{validate_fast?}")
+
               Stream.concat([block], Model.SyncSql.resolve(blocks))
               |> Chain.import_blocks(validate_fast?)
             catch
               kind, reason ->
-                if Process.whereis(:active_sync) != nil, do: Process.unregister(:active_sync)
-                PubSub.publish(:rpc, {:rpc, :syncing, false})
+                release_active_sync(me)
                 {:error, {kind, reason}}
             end
 
@@ -536,6 +547,18 @@ defmodule Network.PeerHandler do
       {[@response, @publish, "ok"], %{state | job: job}}
     else
       {[@response, @publish, "ok"], state}
+    end
+  end
+
+  defp release_active_sync(owner_pid) do
+    if Process.whereis(:active_sync) == owner_pid and Process.whereis(:active_sync_job) == nil do
+      try do
+        Process.unregister(:active_sync)
+      rescue
+        ArgumentError -> :ok
+      end
+
+      PubSub.publish(:rpc, {:rpc, :syncing, false})
     end
   end
 
