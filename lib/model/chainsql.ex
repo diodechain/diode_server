@@ -803,4 +803,38 @@ defmodule Model.ChainSql do
       end
     end)
   end
+
+  @doc """
+  Returns up to `limit` most recent normative block headers as `[parent: ..., hash: ..., number: ...]`
+  ordered descending by `number` (uses the `block_number` index).
+  """
+  def recent_block_hashes(limit) when is_integer(limit) and limit > 0 do
+    query!(
+      __MODULE__,
+      "SELECT parent, hash, number FROM blocks WHERE number NOT NULL ORDER BY number DESC LIMIT ?1",
+      bind: [limit]
+    )
+  end
+
+  @doc """
+  Indexed lookup of a normative block hash by block number (`block_number` index).
+  """
+  def block_hash_by_number(number) when is_integer(number) do
+    case query!(__MODULE__, "SELECT hash FROM blocks WHERE number = ?1 LIMIT 1", bind: [number]) do
+      [[hash: hash]] -> hash
+      [] -> nil
+    end
+  end
+
+  @doc """
+  Indexed lookup of a block number by hash (PRIMARY KEY).
+  Returns `nil` when absent, `true` when stored as an alt block (`number IS NULL`), or the integer number.
+  """
+  def block_number_by_hash(hash) when is_binary(hash) do
+    case query!(__MODULE__, "SELECT number FROM blocks WHERE hash = ?1 LIMIT 1", bind: [hash]) do
+      [[number: nil]] -> true
+      [[number: number]] -> number
+      [] -> nil
+    end
+  end
 end

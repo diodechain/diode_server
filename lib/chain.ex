@@ -395,7 +395,7 @@ defmodule Chain do
 
             # Recursively makes a new branch normative
             ChainSql.put_peak(block_hash)
-            ets_refetch(block_hash, number)
+            ets_refetch(block_hash, number, max(0, number - cache_size() + 1))
           end
 
           state = %{state | peak_hash: block_hash, peak_num: number}
@@ -626,22 +626,24 @@ defmodule Chain do
   #######################
   # ETS CACHE FUNCTIONS
   #######################
+  @default_cache_size 50_000
+  @default_alt_cache_size 1_000
+
+  def cache_size() do
+    case :persistent_term.get({__MODULE__, :cache_size}, nil) do
+      nil -> Diode.get_env_int("CHAIN_CACHE_SIZE", @default_cache_size)
+      size -> size
+    end
+  end
+
   defp ets_prefetch() do
     _clear()
 
-    # Diode.start_subwork("clearing alt blocks", fn ->
-    # ChainSql.clear_alt_blocks()
-    # for block <- ChainSql.alt_blocks(), do: ets_add_alt(block)
-    # end)
-
     Diode.start_subwork("preloading hashes", fn ->
       _ =
-        ChainSql.all_block_hashes()
+        ChainSql.recent_block_hashes(cache_size())
+        |> Enum.reverse()
         |> Enum.reduce_while(nil, fn
-          {:prefetch, prefetch}, _prev ->
-            :ets.insert(__MODULE__, prefetch)
-            {:cont, nil}
-
           [parent: parent, hash: hash, number: number], prev ->
             if prev != nil and prev != parent do
               Diode.puts(
@@ -658,12 +660,11 @@ defmodule Chain do
     end)
   end
 
-  # Just fetching blocks of a newly adopted chain branch
-  defp ets_refetch(nil, _) do
-    :ok
-  end
+  # Just fetching blocks of a newly adopted chain branch within the hot window
+  defp ets_refetch(nil, _number, _min_num), do: :ok
+  defp ets_refetch(_block_hash, number, min_num) when number < min_num, do: :ok
 
-  defp ets_refetch(block_hash, number) do
+  defp ets_refetch(block_hash, number, min_num) do
     case do_ets_lookup(number) do
       [{^number, ^block_hash}] ->
         :ok
@@ -672,55 +673,93 @@ defmodule Chain do
         Logger.debug("ets_refetch(#{number}) -> #{inspect(other)}")
         ets_add_placeholder(block_hash, number)
         [parent_hash] = BlockProcess.fetch(block_hash, [:parent_hash])
-        ets_refetch(parent_hash, number - 1)
+        ets_refetch(parent_hash, number - 1, min_num)
     end
   end
 
   def ets_add_alt(block) do
-    # block = Block.strip_state(block)
-    _insert(Block.hash(block), true)
+    :ets.insert(__MODULE__.Alt, {Block.hash(block), true})
+    maybe_trim_alt_cache()
+  end
+
+  defp maybe_trim_alt_cache() do
+    if :ets.info(__MODULE__.Alt, :size) > @default_alt_cache_size do
+      :ets.delete_all_objects(__MODULE__.Alt)
+    end
   end
 
   defp ets_add_placeholder(hash, number) do
+    case _lookup(number) do
+      [{^number, old_hash}] when old_hash != hash ->
+        :ets.delete(__MODULE__, old_hash)
+
+      _ ->
+        :ok
+    end
+
+    :ets.delete(__MODULE__.Alt, hash)
     _insert2(hash, number)
+    evict = number - cache_size()
+
+    if evict >= 0 do
+      case _lookup(evict) do
+        [{^evict, old_hash}] ->
+          :ets.delete(__MODULE__, evict)
+          :ets.delete(__MODULE__, old_hash)
+
+        [] ->
+          :ok
+      end
+    end
   end
 
   defp ets_lookup_hash(number) when is_integer(number) do
     case do_ets_lookup(number) do
-      [] -> nil
       [{^number, block_hash}] -> block_hash
+      [] -> ChainSql.block_hash_by_number(number)
     end
   end
 
   defp ets_lookup(hash) when is_binary(hash) do
     case do_ets_lookup(hash) do
-      [] -> nil
-      [{^hash, num_or_true}] -> num_or_true
+      [{^hash, num_or_true}] ->
+        num_or_true
+
+      [] ->
+        case :ets.lookup(__MODULE__.Alt, hash) do
+          [{^hash, true}] ->
+            true
+
+          [] ->
+            case ChainSql.Writer.peek(hash) do
+              nil -> ChainSql.block_number_by_hash(hash)
+              _block -> true
+            end
+        end
     end
   end
 
   defp do_ets_lookup(number) do
     _lookup(number)
-    # Regularly getting output like this from the code below:
-    # Slow ets lookup 16896
-    # Slow ets lookup 10506
-
-    # {time, ret} = :timer.tc(fn -> _lookup(number) end)
-
-    # if time > 10000 do
-    #   :io.format("Slow ets lookup ~p~n", [time])
-    # end
-
-    # ret
   end
 
   defp _create(ets_extra) do
+    :persistent_term.put(
+      {__MODULE__, :cache_size},
+      Diode.get_env_int("CHAIN_CACHE_SIZE", @default_cache_size)
+    )
+
     __MODULE__ =
       :ets.new(__MODULE__, [:named_table, :public, {:read_concurrency, true}] ++ ets_extra)
+
+    :ets.new(__MODULE__.Alt, [:named_table, :public, {:read_concurrency, true}] ++ ets_extra)
   end
 
   defp _lookup(number), do: :ets.lookup(__MODULE__, number)
-  defp _insert(key, value), do: :ets.insert(__MODULE__, {key, value})
   defp _insert2(key, value), do: :ets.insert(__MODULE__, [{key, value}, {value, key}])
-  defp _clear(), do: :ets.delete_all_objects(__MODULE__)
+
+  defp _clear() do
+    :ets.delete_all_objects(__MODULE__)
+    :ets.delete_all_objects(__MODULE__.Alt)
+  end
 end
