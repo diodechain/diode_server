@@ -39,10 +39,13 @@ defmodule Model.ChainSql do
       GenServer.cast(__MODULE__, cmd)
     end
 
+    @write_batch_size 64
+    @write_buffer_high_water 128
+
     def submit_new_block(block) do
       Ets.put(__MODULE__, Block.hash(block), block)
 
-      if Ets.size(__MODULE__) > 24 or ChainSql.is_jumpblock(block) do
+      if Ets.size(__MODULE__) > @write_buffer_high_water or ChainSql.is_jumpblock(block) do
         IO.puts("block write buffer pause")
         GenServer.call(__MODULE__, {:submit, {:hash, Block.hash(block)}}, :infinity)
       else
@@ -140,46 +143,61 @@ defmodule Model.ChainSql do
       state
     end
 
-    defp write(state = %Writer{blocks: [a | rest], db: db}) do
-      do_write({db, a})
-      GenServer.cast(self(), :write)
+    defp write(state = %Writer{blocks: blocks, db: db}) do
+      {batch, rest} = Enum.split(blocks, @write_batch_size)
+
+      prepared =
+        Enum.map(batch, fn
+          {:task, hash, task} ->
+            case peek(hash) do
+              nil ->
+                :skip
+
+              block ->
+                send(task, :fetch)
+
+                receive do
+                  {^task, encoded_state} -> {:new_block, block, encoded_state}
+                end
+            end
+
+          {:hash, hash} ->
+            case peek(hash) do
+              nil -> :skip
+              block -> {:new_block, block, ChainSql.prepare_state(block)}
+            end
+
+          {:num, block_ref} ->
+            [hash, number] = BlockProcess.fetch(block_ref, [:hash, :number])
+            {:num, hash, number}
+        end)
+
+      inserted_hashes =
+        Sql.with_transaction(db, fn tx_db ->
+          Enum.reduce(prepared, [], fn
+            {:num, hash, number}, acc ->
+              Sql.query!(tx_db, "UPDATE blocks SET number = ?2 WHERE hash = ?1",
+                bind: [hash, number]
+              )
+
+              acc
+
+            {:new_block, block, encoded_state}, acc ->
+              ChainSql.do_put_new_block_in_tx(tx_db, block, encoded_state)
+              [Block.hash(block) | acc]
+
+            :skip, acc ->
+              acc
+          end)
+        end)
+
+      Enum.each(inserted_hashes, fn hash -> Ets.remove(__MODULE__, hash) end)
+
+      if rest != [] do
+        GenServer.cast(self(), :write)
+      end
+
       %Writer{state | blocks: rest}
-    end
-
-    defp do_write({db, {:num, block_ref}}) do
-      ChainSql.do_put_block_number(db, block_ref)
-    end
-
-    defp do_write({db, {:hash, hash}}) do
-      case peek(hash) do
-        nil ->
-          IO.puts("skipping re-write of block #{Base16.encode(hash)}")
-
-        block ->
-          # IO.puts("writing block #{Base16.encode(hash)}")
-          ChainSql.do_put_new_block(db, block)
-          Ets.remove(__MODULE__, Block.hash(block))
-          GenServer.cast(self(), :write)
-      end
-    end
-
-    defp do_write({db, {:task, hash, task}}) do
-      case peek(hash) do
-        nil ->
-          IO.puts("skipping re-write of block #{Base16.encode(hash)}")
-
-        block ->
-          # IO.puts("writing block #{Base16.encode(hash)}")
-          send(task, :fetch)
-
-          receive do
-            {^task, encoded_state} ->
-              ChainSql.do_put_new_block(db, block, encoded_state)
-          end
-
-          Ets.remove(__MODULE__, Block.hash(block))
-          GenServer.cast(self(), :write)
-      end
     end
   end
 
@@ -320,28 +338,30 @@ defmodule Model.ChainSql do
 
     with_transaction(
       db,
-      fn db ->
-        query(
-          db,
-          "INSERT OR FAIL INTO blocks (hash, parent, miner, data, state) VALUES(?1, ?2, ?3, ?4, ?5)",
-          bind: [
-            Block.hash(block),
-            Block.parent_hash(block),
-            Block.miner(block) |> Wallet.pubkey!(),
-            Block.strip_state(block) |> BertInt.encode_zstd!(),
-            encoded_state
-          ]
-        )
-        |> case do
-          {:ok, _some} ->
-            put_transactions(db, block)
-            true
-
-          {:error, _some} ->
-            false
-        end
-      end
+      fn tx_db -> do_put_new_block_in_tx(tx_db, block, encoded_state) end
     )
+  end
+
+  def do_put_new_block_in_tx(db, block, encoded_state) do
+    query(
+      db,
+      "INSERT OR FAIL INTO blocks (hash, parent, miner, data, state) VALUES(?1, ?2, ?3, ?4, ?5)",
+      bind: [
+        Block.hash(block),
+        Block.parent_hash(block),
+        Block.miner(block) |> Wallet.pubkey!(),
+        Block.strip_state(block) |> BertInt.encode_zstd!(),
+        encoded_state
+      ]
+    )
+    |> case do
+      {:ok, _some} ->
+        put_transactions(db, block)
+        true
+
+      {:error, _some} ->
+        false
+    end
   end
 
   @spec put_block(Chain.Block.t()) :: Chain.Block.t()

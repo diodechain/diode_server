@@ -428,6 +428,33 @@ defmodule Chain do
     end)
   end
 
+  def handle_call(
+        {:add_block_bulk, block_hash, parent_hash},
+        _from,
+        state = %Chain{peak_hash: peak_hash}
+      ) do
+    [peak_total_difficulty] = BlockProcess.fetch(peak_hash, [:total_difficulty])
+
+    [total_difficulty, number, epoch] =
+      BlockProcess.fetch(block_hash, [:total_difficulty, :number, :epoch])
+
+    if peak_hash != parent_hash and total_difficulty <= peak_total_difficulty do
+      {:reply, :stored, state}
+    else
+      if peak_hash == parent_hash do
+        Stats.incr(:block_cnt)
+        ChainSql.put_block_number(block_hash)
+        ets_add_placeholder(block_hash, number)
+      else
+        ChainSql.put_peak(block_hash)
+        ets_refetch(block_hash, number)
+      end
+
+      :persistent_term.put(:epoch, epoch)
+      {:reply, :added, %{state | peak_hash: block_hash, peak_num: number}}
+    end
+  end
+
   def handle_call({:call, fun}, from, state) when is_function(fun) do
     fun.(state, from)
   end
@@ -457,8 +484,14 @@ defmodule Chain do
 
   defp do_import_blocks(blocks, validate_fast?) do
     # replay block backup list
-    {lastblock, _count} =
+    {lastblock, count} =
       Enum.reduce_while(blocks, {:ok, 0}, &do_import_blocks_reduce(&1, validate_fast?, &2))
+
+    if count > 0 and is_binary(lastblock) do
+      BlockProcess.with_block(lastblock, &Chain.Pool.remove_transactions/1)
+      PubSub.publish(:rpc, {:rpc, :block, lastblock})
+      Chain.Worker.update()
+    end
 
     finish_sync()
     lastblock
@@ -471,7 +504,10 @@ defmodule Chain do
   end
 
   defp do_import_blocks_reduce(nextblock, validate_fast?, {_status, count}) do
-    :erlang.garbage_collect()
+    if count > 0 and rem(count, 500) == 0 do
+      :erlang.garbage_collect()
+    end
+
     block_hash = Block.hash(nextblock)
 
     if block_by_hash?(block_hash) do
@@ -485,7 +521,7 @@ defmodule Chain do
         %Chain.Block{} = block ->
           case import_blocks_resolve_hash(block, nextblock) do
             <<h::binary-size(32)>> ->
-              add_block(h, false, false)
+              add_block_bulk(h, Block.parent_hash(block))
               {:cont, {h, count + 1}}
 
             nil ->
@@ -505,6 +541,10 @@ defmodule Chain do
           {:halt, {nonblock, count}}
       end
     end
+  end
+
+  defp add_block_bulk(block_hash, parent_hash) do
+    GenServer.call(__MODULE__, {:add_block_bulk, block_hash, parent_hash}, :infinity)
   end
 
   # Fast validation (validate(..., true)) uses finalize_header(..., true) which does not
