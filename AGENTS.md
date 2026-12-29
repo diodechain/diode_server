@@ -11,7 +11,7 @@ Ethereum-compatible JSON-RPC endpoint plus the Diode PEER/EDGE protocols.
   asdf is initialized from `~/.bashrc`, so `mix`/`iex`/`erl` are on `PATH` in
   interactive shells; the asdf shims also work directly via
   `~/.asdf/shims`. Non-interactive scripts can `. "$HOME/.asdf/asdf.sh"` first
-  (this is what `./run`, `./staging`, etc. already do).
+  (this is what `./run` already does).
 - Erlang MUST be built with the `observer`/`et` apps present. `mix.exs` lists
   `:observer` in `extra_applications`, so a stripped OTP build (e.g.
   `--without-observer`) makes `mix test` and app startup fail with

@@ -115,7 +115,7 @@ defmodule Diode.Mixfile do
       {:poison, "~> 6.0"},
       {:profiler, github: "dominicletz/profiler"},
       {:sqlitex, github: "diodechain/sqlitex"},
-      {:while, "~> 0.2"},
+      {:while, "~> 0.2", only: :test},
 
       # linting
       {:dialyxir, "~> 1.1", only: [:dev], runtime: false},

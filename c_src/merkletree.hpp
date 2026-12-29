@@ -397,7 +397,6 @@ struct Item {
     void each(Tree &tree, std::function<void(pair_t &)> func);
 
     uint256_t *ensure_hashes();
-    const uint256_t *hashes_ro() const { return hash_values; }
 };
 
 class Tree {
@@ -408,13 +407,7 @@ public:
     ItemId root_id;
 
     void split_node(ItemId tree_id);
-    ItemId update_merkle_hash_count(ItemId item_id, bin_t &binary_buffer);
     void bucket_to_leafes(Item &item, bin_t &binary_buffer);
-
-    Item *node(ItemId id) { return pool->get(id); }
-    const Item *node(ItemId id) const { return pool->get(id); }
-
-    ItemId fork_for_write(ItemId id);
 
     Tree();
     Tree(const Tree &other);
