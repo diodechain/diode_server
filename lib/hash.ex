@@ -22,14 +22,6 @@ defmodule Hash do
     <<0::unsigned-size(missing), bin::binary>>
   end
 
-  def printable(nil) do
-    "nil"
-  end
-
-  def printable(binary) do
-    Base16.encode(binary)
-  end
-
   def to_address(hash = <<_::160>>) do
     hash
   end

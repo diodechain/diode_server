@@ -5,8 +5,13 @@ defmodule Network.RpcWs do
   @behaviour :cowboy_websocket
   require Logger
 
+  @max_frame_size 1_048_576
+  @max_inflight_rpcs 16
+  @max_subscriptions 64
+
   def init(req, state) do
-    {:cowboy_websocket, req, state, %{compress: true, idle_timeout: 60 * 60_000}}
+    {:cowboy_websocket, req, state,
+     %{compress: true, idle_timeout: 60 * 60_000, max_frame_size: @max_frame_size}}
   end
 
   def websocket_init(state) do
@@ -35,17 +40,14 @@ defmodule Network.RpcWs do
 
           {:reply, {:text, Poison.encode!(response)}, state}
 
+        list when is_list(list) ->
+          handle_ws_batch(message, list, state)
+
+        %{"_json" => list} when is_list(list) ->
+          handle_ws_batch(message, list, state)
+
         _other ->
-          pid = self()
-
-          spawn_link(fn ->
-            {_status, response} =
-              Network.Rpc.handle_jsonrpc(message, extra: {__MODULE__, :execute_rpc})
-
-            send(pid, {:reply, {:text, Poison.encode!(response)}})
-          end)
-
-          {:ok, state}
+          dispatch_async_ws_rpc(message, state)
       end
     else
       _ ->
@@ -57,39 +59,108 @@ defmodule Network.RpcWs do
     case method do
       "eth_subscribe" ->
         case params do
-          ["newHeads", %{"includeTransactions" => includeTransactions}] ->
+          ["newHeads", %{"includeTransactions" => includeTransactions}]
+          when is_boolean(includeTransactions) ->
             subscribe({:block, includeTransactions})
 
+          ["newHeads", %{"includeTransactions" => _invalid}] ->
+            {nil, 400, %{"message" => "Invalid eth_subscribe params", "code" => -32602}}
+
           ["newHeads" | _] ->
-            :ok
             subscribe({:block, false})
 
           ["syncing"] ->
             subscribe(:syncing)
+
+          _ ->
+            {nil, 400, %{"message" => "Invalid eth_subscribe params", "code" => -32602}}
         end
 
       "eth_unsubscribe" ->
-        [id] = params
+        case params do
+          [id] when is_binary(id) ->
+            ret =
+              case Process.delete({:subs, id}) do
+                nil -> false
+                _ -> true
+              end
 
-        ret =
-          case Process.delete({:subs, id}) do
-            nil -> false
-            _ -> true
-          end
+            {ret, 200, nil}
 
-        {ret, 200, nil}
+          _ ->
+            {nil, 400, %{"message" => "Invalid eth_unsubscribe params", "code" => -32602}}
+        end
 
       _ ->
         nil
     end
   end
 
-  defp subscribe(what) do
-    id = Base16.encode(Random.uint63h(), false)
-    Process.put({:subs, id}, what)
+  defp handle_ws_batch(message, list, state) do
+    if Enum.any?(list, fn
+         %{"method" => m} when m in ["eth_subscribe", "eth_unsubscribe"] -> true
+         _ -> false
+       end) do
+      resp =
+        Poison.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => nil,
+          "error" => %{
+            "message" => "Subscriptions cannot be batched",
+            "code" => -32600
+          }
+        })
 
-    # Netowrk.Rpc.result() format
-    {id, 200, nil}
+      {:reply, {:text, resp}, state}
+    else
+      dispatch_async_ws_rpc(message, state)
+    end
+  end
+
+  defp dispatch_async_ws_rpc(message, state) do
+    inflight = Process.get(:rpc_inflight, %{})
+
+    if map_size(inflight) >= @max_inflight_rpcs do
+      resp =
+        Poison.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => if(is_map(message), do: message["id"], else: nil),
+          "error" => %{"message" => "Too many concurrent requests", "code" => -32005}
+        })
+
+      {:reply, {:text, resp}, state}
+    else
+      pid = self()
+
+      {_task_pid, ref} =
+        spawn_monitor(fn ->
+          {_status, response} =
+            Network.Rpc.handle_jsonrpc(message, extra: {__MODULE__, :execute_rpc})
+
+          send(pid, {:reply, {:text, Poison.encode!(response)}})
+        end)
+
+      Process.put(:rpc_inflight, Map.put(inflight, ref, true))
+      {:ok, state}
+    end
+  end
+
+  defp subscribe(what) do
+    count =
+      Enum.count(Process.get(), fn
+        {{:subs, _id}, _val} -> true
+        _ -> false
+      end)
+
+    if count >= @max_subscriptions do
+      {nil, 429, %{"message" => "Too many subscriptions", "code" => -32005}}
+    else
+      id = Base16.encode(Random.uint63h(), false)
+      Process.put({:subs, id}, what)
+
+      # Netowrk.Rpc.result() format
+      {id, 200, nil}
+    end
   end
 
   def websocket_terminate(_terminate_reason, _arg1, _state) do
@@ -98,6 +169,12 @@ defmodule Network.RpcWs do
 
   def websocket_info({:reply, reply}, state) do
     {:reply, reply, state}
+  end
+
+  def websocket_info({:DOWN, ref, :process, _pid, _reason}, state) do
+    inflight = Process.get(:rpc_inflight, %{})
+    Process.put(:rpc_inflight, Map.delete(inflight, ref))
+    {:ok, state}
   end
 
   def websocket_info(any, state) do

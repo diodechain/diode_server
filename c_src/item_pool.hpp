@@ -27,28 +27,41 @@ public:
 
     ~ItemPool();
 
+    std::unique_lock<std::recursive_mutex> lock_pool() const {
+        return std::unique_lock<std::recursive_mutex>(mtx);
+    }
+
     Item *get(ItemId id);
     const Item *get(ItemId id) const;
+    Item *get_nolock(ItemId id);
+    const Item *get_nolock(ItemId id) const;
 
     /** New leaf node (empty bucket); refcnt starts at 0 — caller links via set_left/set_right/root. */
     ItemId alloc_leaf(Tree &tree);
+    ItemId alloc_leaf_nolock(Tree &tree);
 
     /** Decrement ref; when zero, recursively release children and free slot. */
     void decr_ref(ItemId id);
+    void decr_ref_nolock(ItemId id);
 
     void incr_ref(ItemId id);
+    void incr_ref_nolock(ItemId id);
 
     /** Copy node payload and share child ids (+1 ref each child). New node refcnt 0 until linked. */
     ItemId clone_for_fork(ItemId id, Tree &tree);
+    ItemId clone_for_fork_nolock(ItemId id, Tree &tree);
 
     void set_left(ItemId parent, ItemId child);
     void set_right(ItemId parent, ItemId child);
+    void set_left_nolock(ItemId parent, ItemId child);
+    void set_right_nolock(ItemId parent, ItemId child);
 
     /** First root node for a new tree (refcnt 1). */
     ItemId create_root(Tree &tree);
 
     /** True if this node is only referenced from one incoming edge (safe to mutate in place). */
     bool is_unique(ItemId id) const;
+    bool is_unique_nolock(ItemId id) const;
 
     size_t live_nodes() const;
 
@@ -65,9 +78,6 @@ private:
     std::vector<ItemId> free_list;
 
     void ensure_slot(ItemId id);
-
-    ItemId alloc_leaf_nolock(Tree &tree);
-    void incr_ref_nolock(ItemId id);
 };
 
 #endif

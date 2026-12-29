@@ -5,7 +5,6 @@ defmodule KBuckets do
   @moduledoc """
   Provides 256 bits k-buckets for hashes
   """
-  alias Object.Server, as: Server
   import Wallet
 
   defmodule Item do
@@ -54,13 +53,6 @@ defmodule KBuckets do
   def object(item = %Item{}) do
     Model.KademliaSql.object(key(item))
     |> Object.decode!()
-  end
-
-  def to_uri(item) do
-    server = object(item)
-    host = Server.host(server)
-    port = Server.peer_port(server)
-    "diode://#{item.node_id}@#{host}:#{port}"
   end
 
   def size({:kbucket, _self_id, tree}) do
@@ -158,28 +150,11 @@ defmodule KBuckets do
   end
 
   @doc """
-    next_n returns the n next nodes in clockwise order on the ring.
-  """
-  def next_n(kb, item \\ nil, n) do
-    to_ring_list(kb, item)
-    |> Enum.take(n)
-  end
-
-  @doc """
     prev returns the previous nodes in counter-clockwise order on the ring.
   """
   def prev(kb, item \\ nil) do
     to_ring_list(kb, item)
     |> Enum.reverse()
-  end
-
-  @doc """
-    prev_n returns the n previous nodes in counter-clockwise order on the ring.
-  """
-  def prev_n(kb, item \\ nil, n) do
-    to_ring_list(kb, item)
-    |> Enum.reverse()
-    |> Enum.take(n)
   end
 
   def unique(list) when is_list(list) do

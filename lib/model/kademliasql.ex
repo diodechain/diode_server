@@ -23,14 +23,6 @@ defmodule Model.KademliaSql do
     end)
   end
 
-  def clear() do
-    query!("DELETE FROM p2p_objects")
-  end
-
-  def append!(_key, _value) do
-    throw(:not_implemented)
-  end
-
   def maybe_update_object(key, encoded_object) when is_binary(encoded_object) do
     object = Object.decode!(encoded_object)
     maybe_update_object(key, object)
@@ -59,20 +51,8 @@ defmodule Model.KademliaSql do
     query!("REPLACE INTO p2p_objects (key, object) VALUES(?1, ?2)", bind: [key, object])
   end
 
-  def delete_object(key) do
-    query!("DELETE FROM p2p_objects WHERE key = ?1", bind: [key])
-  end
-
   def object(key) do
     Sql.fetch!(__MODULE__, "SELECT object FROM p2p_objects WHERE key = ?1", key)
-  end
-
-  def scan() do
-    query!("SELECT key, object FROM p2p_objects")
-    |> Enum.map(fn [key: key, object: obj] ->
-      obj = BertInt.decode!(obj) |> Object.decode!()
-      {key, obj}
-    end)
   end
 
   @spec objects(integer, integer) :: any

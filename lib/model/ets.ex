@@ -6,20 +6,12 @@ defmodule Model.Ets do
     ^name = :ets.new(name, [:named_table, :public] ++ extra)
   end
 
-  def clear(name) do
-    :ets.delete_all_objects(name)
-  end
-
   def put(name, idx, item) do
     :ets.insert(name, {idx, item})
   end
 
   def remove(name, idx) do
     :ets.delete(name, idx)
-  end
-
-  def to_list(name) do
-    :ets.tab2list(name)
   end
 
   def keys(name) do
@@ -35,9 +27,5 @@ defmodule Model.Ets do
 
   def size(name) do
     :ets.info(name, :size)
-  end
-
-  def member?(name, idx) do
-    :ets.member(name, idx)
   end
 end

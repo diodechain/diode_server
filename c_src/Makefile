@@ -22,12 +22,16 @@ test:
 	$(CXX) -o test main.cpp ${OPTS}
 	./test
 
-# Native tests + difference_stress under ASan/UBSan (no Elixir).
-# detect_leaks=0: GlobalStripePool / process exit keeps slab allocations (noise for LSan).
+# Native tests + difference_stress under ASan/UBSan/LSan (no Elixir).
 test-asan:
 	$(CXX) -o test_asan main.cpp $(OPTS_ASAN)
+ifeq ($(UNAME_S),Linux)
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1:halt_on_error=1 ./test_asan diffstress
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1:halt_on_error=1 ./test_asan
+else
 	ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:halt_on_error=1 ./test_asan diffstress
 	ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:halt_on_error=1 ./test_asan
+endif
 
 .PHONY: bench
 bench:

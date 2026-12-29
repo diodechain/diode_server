@@ -14,6 +14,9 @@ extern "C" {
 #include <algorithm>
 #include <cstring>
 #include <cstdio>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -39,6 +42,21 @@ static ERL_NIF_TERM make_atom(ErlNifEnv *env, const char *atom_name);
 static ERL_NIF_TERM make_binary(ErlNifEnv *env, uint8_t *data, size_t size);
 static volatile int shared_states = 0;
 static volatile int resources = 0;
+
+// Pre-interned atoms initialized once in on_load (valid across all envs/threads).
+static ERL_NIF_TERM atom_nil;
+static ERL_NIF_TERM atom_false;
+static ERL_NIF_TERM atom_struct;
+static ERL_NIF_TERM atom_chain_account;
+static ERL_NIF_TERM atom_map_merkle_tree;
+static ERL_NIF_TERM atom_nonce;
+static ERL_NIF_TERM atom_balance;
+static ERL_NIF_TERM atom_storage_root;
+static ERL_NIF_TERM atom_code;
+static ERL_NIF_TERM atom_map_backed;
+static ERL_NIF_TERM atom_root_hash;
+static ERL_NIF_TERM atom_code_hash;
+static ERL_NIF_TERM atom_state;
 
 #ifdef DEBUG
 #define STAT(cmd) { enif_mutex_lock(stats_mutex); cmd; enif_mutex_unlock(stats_mutex); }
@@ -105,6 +123,14 @@ public:
         enif_mutex_lock(mtx);
     }
 
+    void swap_to(ErlNifMutex *new_mtx) {
+        unlock();
+        mtx = new_mtx;
+        if (mtx) {
+            enif_mutex_lock(mtx);
+        }
+    }
+
     void unlock() {
         if (mtx) {
             enif_mutex_unlock(mtx);
@@ -114,6 +140,56 @@ public:
 
     ~Lock() {
         unlock();
+    }
+};
+
+struct MapIteratorGuard {
+    ErlNifEnv *env;
+    ErlNifMapIterator iter;
+    bool active = false;
+
+    explicit MapIteratorGuard(ErlNifEnv *e) : env(e) {}
+
+    bool create(ERL_NIF_TERM map, ErlNifMapIteratorEntry pos) {
+        active = enif_map_iterator_create(env, map, &iter, pos) != 0;
+        return active;
+    }
+
+    void destroy() {
+        if (active) {
+            enif_map_iterator_destroy(env, &iter);
+            active = false;
+        }
+    }
+
+    ~MapIteratorGuard() {
+        destroy();
+    }
+};
+
+template <typename T>
+struct ResourceGuard {
+    T *ptr = nullptr;
+
+    explicit ResourceGuard(T *p = nullptr) : ptr(p) {}
+
+    T *get() const { return ptr; }
+
+    T *release() {
+        T *out = ptr;
+        ptr = nullptr;
+        return out;
+    }
+
+    void reset(T *p = nullptr) {
+        if (ptr) {
+            enif_release_resource(ptr);
+        }
+        ptr = p;
+    }
+
+    ~ResourceGuard() {
+        reset();
     }
 };
 
@@ -189,11 +265,17 @@ namespace std {
 template<>
 struct hash<uint160_t> {
     std::size_t operator()(const uint160_t &k) const {
-        std::size_t h = 0;
-        for (unsigned i = 0; i < sizeof(k.value); i++) {
-            h = h * 31 + k.value[i];
-        }
-        return h;
+        uint64_t a, b;
+        uint32_t c;
+        memcpy(&a, k.value, 8);
+        memcpy(&b, k.value + 8, 8);
+        memcpy(&c, k.value + 16, 4);
+        uint64_t h = a ^ (b * 0x9e3779b97f4a7c15ULL) ^
+            (static_cast<uint64_t>(c) * 0xbf58476d1ce4e5b9ULL);
+        h ^= h >> 30;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27;
+        return static_cast<std::size_t>(sizeof(std::size_t) < 8 ? (h ^ (h >> 32)) : h);
     }
 };
 }
@@ -214,11 +296,13 @@ struct CompactStorage {
     mutable bool has_root = false;
 
     CompactStorage() = default;
+
     CompactStorage(const CompactStorage &other) : slots(other.slots) {
         std::lock_guard<std::mutex> lock(other.root_mtx);
         root_hash = other.root_hash;
         has_root = other.has_root;
     }
+
     CompactStorage &operator=(const CompactStorage &other) {
         if (this != &other) {
             std::scoped_lock lock(root_mtx, other.root_mtx);
@@ -514,7 +598,9 @@ static bool decode_ext_uint256(const uint8_t *data, size_t size, uint256_t &out)
         if (p + 4 > data + size) {
             return false;
         }
-        int32_t val = (int32_t)((p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]);
+        int32_t val = static_cast<int32_t>(
+            (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+            (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]));
         if (val < 0) {
             return false;
         }
@@ -713,14 +799,14 @@ make_binary(ErlNifEnv *env, uint8_t *data, size_t size)
 
 /* In-place COW: when SharedState is shared (has_clone > 0), detach this resource onto a
  * privately-owned SharedState copy. Caller must hold mt->shared_state->mtx. */
-static void make_writeable_locked(merkletree *mt)
+static void make_writeable_locked(merkletree *mt, Lock &lock)
 {
     SharedState *state = mt->shared_state;
     if (state->has_clone > 0) {
+        SharedState *copy = new SharedState(*state);
         state->has_clone -= 1;
-        mt->shared_state = new SharedState(*state);
-        enif_mutex_unlock(state->mtx);
-        enif_mutex_lock(mt->shared_state->mtx);
+        mt->shared_state = copy;
+        lock.swap_to(copy->mtx);
         print("CREATING (UNCLONING)");
     }
 }
@@ -739,12 +825,13 @@ static bool decode_storage_slot(const ErlNifBinary &key_binary,
 static bool insert_binary_pair(Tree &tree, const ErlNifBinary &key_binary,
         const ErlNifBinary &value_binary, bin_t &key_scratch)
 {
-    StorageSlot slot;
-    if (!decode_storage_slot(key_binary, value_binary, slot)) {
+    if (value_binary.size != 32) {
         return false;
     }
-    key_scratch.assign(slot.key.value, slot.key.value + 32);
-    tree.insert_item(key_scratch, slot.value);
+    uint256_t value;
+    memcpy(value.value, value_binary.data, 32);
+    key_scratch.assign(key_binary.data, key_binary.data + key_binary.size);
+    tree.insert_item(key_scratch, value);
     return true;
 }
 
@@ -807,7 +894,8 @@ make_proof(ErlNifEnv *env, proof_t& proof)
         case 2:
         {
             ERL_NIF_TERM ret;
-            if (!enif_binary_to_term(env, proof.term.data(), proof.term.size(), &ret, 0)) {
+            if (!enif_binary_to_term(env, proof.term.data(), proof.term.size(), &ret,
+                    ERL_NIF_BIN2TERM_SAFE)) {
                 return make_atom(env, "error");
             }
             return ret;
@@ -838,6 +926,19 @@ merkletree_nif_stats(ErlNifEnv *env, int argc, const ERL_NIF_TERM /*argv*/[])
     ERL_NIF_TERM shared_term = enif_make_int(env, shared);
     ERL_NIF_TERM resources_term = enif_make_int(env, res);
     return enif_make_tuple4(env, locked_term, orphans_term, shared_term, resources_term);
+}
+
+static ERL_NIF_TERM
+merkletree_malloc_trim(ErlNifEnv *env, int argc, const ERL_NIF_TERM /*argv*/[])
+{
+    if (argc != 0) {
+        return enif_make_badarg(env);
+    }
+#ifdef __GLIBC__
+    return enif_make_int(env, malloc_trim(0));
+#else
+    return enif_make_int(env, 0);
+#endif
 }
 
 static ERL_NIF_TERM
@@ -969,11 +1070,10 @@ static void insert_state_trie_hash(SharedAccountMap *shared, const uint160_t &ad
 {
     bin_t key(addr.value, addr.value + 20);
     merkletree *mt = shared->state_trie;
-    enif_mutex_lock(mt->shared_state->mtx);
-    make_writeable_locked(mt);
+    Lock lock(mt);
+    make_writeable_locked(mt, lock);
     uint256_t hash_value = hash;
     mt->shared_state->tree.insert_item(key, hash_value);
-    enif_mutex_unlock(mt->shared_state->mtx);
 }
 
 static void update_state_trie_for_entry(SharedAccountMap *shared, const uint160_t &addr,
@@ -1019,7 +1119,8 @@ make_tree_roots_blob(ErlNifEnv *env, Tree &tree)
 static merkletree *
 storage_from_kv_list(ErlNifEnv *env, ERL_NIF_TERM list)
 {
-    merkletree *mt = alloc_merkletree_resource();
+    ResourceGuard<merkletree> mt_guard(alloc_merkletree_resource());
+    merkletree *mt = mt_guard.get();
     bin_t key_scratch;
     size_t i = 0;
     ERL_NIF_TERM head, tail = list;
@@ -1037,7 +1138,7 @@ storage_from_kv_list(ErlNifEnv *env, ERL_NIF_TERM list)
             }
 
             ErlNifBinary key_bin, value_bin;
-            if (!enif_inspect_binary(env, elems[0], &key_bin) || key_bin.size != 32 ||
+            if (!enif_inspect_binary(env, elems[0], &key_bin) ||
                 !enif_inspect_binary(env, elems[1], &value_bin) || value_bin.size != 32 ||
                 !insert_binary_pair(mt->shared_state->tree, key_bin, value_bin, key_scratch)) {
                 ok = false;
@@ -1048,10 +1149,9 @@ storage_from_kv_list(ErlNifEnv *env, ERL_NIF_TERM list)
     }
 
     if (!ok) {
-        enif_release_resource(mt);
         return nullptr;
     }
-    return mt;
+    return mt_guard.release();
 }
 
 static ERL_NIF_TERM
@@ -1154,7 +1254,7 @@ account_map_put(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         entry.balance = balance;
         entry.storage = storage;
         entry.code = code;
-        am->shared->accounts[addr] = std::move(entry);
+        am->shared->accounts.insert_or_assign(addr, std::move(entry));
     }
 
     AccountHashCtx hash_ctx;
@@ -1222,6 +1322,10 @@ account_map_to_list(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         i++;
         ERL_NIF_TERM addr = make_binary(env, (uint8_t*)entry.first.value, 20);
         ERL_NIF_TERM account = account_entry_to_term(env, entry.second);
+        ERL_NIF_TERM exc;
+        if (enif_has_pending_exception(env, &exc)) {
+            return account;
+        }
         ERL_NIF_TERM pair = enif_make_tuple2(env, addr, account);
         list = enif_make_list_cell(env, pair, list);
         nif_loop_progress(env, i);
@@ -1251,7 +1355,8 @@ static merkletree *materialize_storage(AccountEntry &entry)
         entry.compact_storage.reset();
         return entry.storage;
     }
-    merkletree *mt = alloc_merkletree_resource();
+    ResourceGuard<merkletree> mt_guard(alloc_merkletree_resource());
+    merkletree *mt = mt_guard.get();
     {
         Lock lock(mt);
         bin_t key_scratch;
@@ -1260,7 +1365,7 @@ static merkletree *materialize_storage(AccountEntry &entry)
             mt->shared_state->tree.insert_item(key_scratch, slot.value);
         }
     }
-    entry.storage = mt;
+    entry.storage = mt_guard.release();
     entry.compact_storage.reset();
     return entry.storage;
 }
@@ -1276,14 +1381,14 @@ static bool storage_root_hash_for_entry(ErlNifEnv *env, const AccountEntry &entr
     if (!entry.compact_storage || entry.compact_storage->slots.empty()) {
         out = empty_storage_root;
         if (entry.compact_storage) {
-            std::lock_guard<std::mutex> rlock(entry.compact_storage->root_mtx);
+            std::lock_guard<std::mutex> root_lock(entry.compact_storage->root_mtx);
             entry.compact_storage->root_hash = out;
             entry.compact_storage->has_root = true;
         }
         return true;
     }
     {
-        std::lock_guard<std::mutex> rlock(entry.compact_storage->root_mtx);
+        std::lock_guard<std::mutex> root_lock(entry.compact_storage->root_mtx);
         if (entry.compact_storage->has_root) {
             out = entry.compact_storage->root_hash;
             return true;
@@ -1300,7 +1405,7 @@ static bool storage_root_hash_for_entry(ErlNifEnv *env, const AccountEntry &entr
     }
     out = temp.root_hash();
     {
-        std::lock_guard<std::mutex> rlock(entry.compact_storage->root_mtx);
+        std::lock_guard<std::mutex> root_lock(entry.compact_storage->root_mtx);
         entry.compact_storage->root_hash = out;
         entry.compact_storage->has_root = true;
     }
@@ -1395,8 +1500,8 @@ static merkletree *storage_for_diff_side(DiffAccountSide &side, merkletree **tem
     if (!side.compact_storage || side.compact_storage->slots.empty()) {
         return empty_storage_tree;
     }
-    merkletree *mt = alloc_merkletree_resource();
-    *temp_out = mt;
+    ResourceGuard<merkletree> mt_guard(alloc_merkletree_resource());
+    merkletree *mt = mt_guard.get();
     {
         Lock lock(mt);
         bin_t key_scratch;
@@ -1405,14 +1510,8 @@ static merkletree *storage_for_diff_side(DiffAccountSide &side, merkletree **tem
             mt->shared_state->tree.insert_item(key_scratch, slot.value);
         }
     }
+    *temp_out = mt_guard.release();
     return mt;
-}
-
-static void release_temp_storage(merkletree *temp)
-{
-    if (temp != nullptr) {
-        enif_release_resource(temp);
-    }
 }
 
 static ERL_NIF_TERM build_storage_diff_list(ErlNifEnv *env, DiffAccountSide &side_a,
@@ -1421,49 +1520,39 @@ static ERL_NIF_TERM build_storage_diff_list(ErlNifEnv *env, DiffAccountSide &sid
     merkletree *temp_a = nullptr;
     merkletree *temp_b = nullptr;
     merkletree *mt_a = storage_for_diff_side(side_a, &temp_a);
+    ResourceGuard<merkletree> guard_a(temp_a);
     merkletree *mt_b = storage_for_diff_side(side_b, &temp_b);
+    ResourceGuard<merkletree> guard_b(temp_b);
 
     if (mt_a == mt_b) {
-        release_temp_storage(temp_a);
-        release_temp_storage(temp_b);
         return enif_make_list(env, 0);
     }
 
     SharedState *s1 = mt_a->shared_state;
     SharedState *s2 = mt_b->shared_state;
     if (s1 == s2) {
-        release_temp_storage(temp_a);
-        release_temp_storage(temp_b);
         return enif_make_list(env, 0);
     }
 
     SharedStateLock state_lock(s1, s2);
 
-    Tree output;
-    s1->tree.difference(s2->tree, output);
-    s2->tree.difference(s1->tree, output);
-
     ERL_NIF_TERM list = enif_make_list(env, 0);
     size_t i = 0;
-    output.each([&](pair_t &pair) {
+    s1->tree.diff_visit(s2->tree, [&](const pair_t *pair1, const pair_t *pair2) {
         i++;
-        ERL_NIF_TERM key_term = make_binary(env, pair.key.data(), pair.key.size());
-
-        auto pair1 = s1->tree.get_item(pair);
-        auto pair2 = s2->tree.get_item(pair);
-
+        const pair_t *key_pair = pair1 ? pair1 : pair2;
+        ERL_NIF_TERM key_term =
+            make_binary(env, const_cast<uint8_t *>(key_pair->key.data()), key_pair->key.size());
         ERL_NIF_TERM value1_term = pair1 == nullptr ? make_atom(env, "nil") :
-            make_binary(env, pair1->value.data(), 32);
+            make_binary(env, const_cast<uint8_t *>(pair1->value.value), 32);
         ERL_NIF_TERM value2_term = pair2 == nullptr ? make_atom(env, "nil") :
-            make_binary(env, pair2->value.data(), 32);
+            make_binary(env, const_cast<uint8_t *>(pair2->value.value), 32);
         ERL_NIF_TERM values = enif_make_tuple2(env, value1_term, value2_term);
         ERL_NIF_TERM item = enif_make_tuple2(env, key_term, values);
         list = enif_make_list_cell(env, item, list);
         nif_loop_progress(env, progress_base + i);
     });
 
-    release_temp_storage(temp_a);
-    release_temp_storage(temp_b);
     return list;
 }
 
@@ -1497,7 +1586,19 @@ account_map_difference_full(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         return enif_make_list(env, 0);
     }
 
+    struct DiffSnapshotGuard {
+        std::vector<DiffItem> &items;
+        explicit DiffSnapshotGuard(std::vector<DiffItem> &d) : items(d) {}
+        ~DiffSnapshotGuard() {
+            for (auto &it : items) {
+                release_snapshot_side(it.a);
+                release_snapshot_side(it.b);
+            }
+        }
+    };
+
     std::vector<DiffItem> diffs;
+    DiffSnapshotGuard diffs_guard(diffs);
 
     {
         DualAccountMapLock map_lock(am_a->shared, am_b->shared);
@@ -1511,14 +1612,12 @@ account_map_difference_full(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         std::vector<uint160_t> keys;
         {
             SharedStateLock trie_lock(trie_a, trie_b);
-            Tree output;
-            trie_a->tree.difference(trie_b->tree, output);
-            trie_b->tree.difference(trie_a->tree, output);
-            output.each([&](pair_t &pair) {
-                if (pair.key.size() != 20) {
+            trie_a->tree.diff_visit(trie_b->tree, [&](const pair_t *a, const pair_t *b) {
+                const pair_t *p = a ? a : b;
+                if (p->key.size() != 20) {
                     return;
                 }
-                keys.push_back(uint160_t(pair.key.data()));
+                keys.push_back(uint160_t(p->key.data()));
             });
         }
         std::sort(keys.begin(), keys.end());
@@ -1542,7 +1641,8 @@ account_map_difference_full(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
                 continue;
             }
 
-            DiffItem item;
+            diffs.emplace_back();
+            DiffItem &item = diffs.back();
             item.addr = addr;
             if (in_a) {
                 snapshot_side(it_a->second, item.a);
@@ -1550,7 +1650,6 @@ account_map_difference_full(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
             if (in_b) {
                 snapshot_side(it_b->second, item.b);
             }
-            diffs.push_back(std::move(item));
             nif_loop_progress(env, i);
         }
     }
@@ -1576,7 +1675,6 @@ account_map_difference_full(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     return list;
 }
 
-static bool map_get_atom(ErlNifEnv *env, ERL_NIF_TERM map, const char *key, ERL_NIF_TERM &out);
 
 static bool term_is_atom_named(ErlNifEnv *env, ERL_NIF_TERM term, const char *name)
 {
@@ -1640,19 +1738,6 @@ static uint256_t read_storage_slot(merkletree *mt, const bin_t &key)
     bin_t lookup = key;
     pair_t *pair = mt->shared_state->tree.get_item(std::move(lookup));
     return pair == nullptr ? uint256_t() : pair->value;
-}
-
-static merkletree *write_storage_slot(AccountEntry &entry, const bin_t &key, const uint256_t &value)
-{
-    merkletree *mt = materialize_storage(entry);
-    enif_mutex_lock(mt->shared_state->mtx);
-    make_writeable_locked(mt);
-    bin_t key_copy = key;
-    uint256_t value_copy = value;
-    mt->shared_state->tree.insert_item(key_copy, value_copy);
-    enif_mutex_unlock(mt->shared_state->mtx);
-    entry.compact_storage.reset();
-    return mt;
 }
 
 static ERL_NIF_TERM make_apply_error(ErlNifEnv *env, const char *reason)
@@ -1723,44 +1808,57 @@ static bool apply_storage_delta(ErlNifEnv *env, AccountEntry &entry, ERL_NIF_TER
         return false;
     }
 
-    ErlNifMapIterator iter;
-    enif_map_iterator_create(env, state_map, &iter, ERL_NIF_MAP_ITERATOR_FIRST);
+    size_t map_sz = 0;
+    if (!enif_get_map_size(env, state_map, &map_sz) || map_sz == 0) {
+        return true;
+    }
+
+    MapIteratorGuard iter_guard(env);
+    if (!iter_guard.create(state_map, ERL_NIF_MAP_ITERATOR_FIRST)) {
+        return false;
+    }
+
+    merkletree *mt = materialize_storage(entry);
+    Lock tree_lock(mt);
+    bool made_writable = false;
 
     ERL_NIF_TERM slot_key, slot_delta;
-    while (enif_map_iterator_get_pair(env, &iter, &slot_key, &slot_delta)) {
+    while (enif_map_iterator_get_pair(env, &iter_guard.iter, &slot_key, &slot_delta)) {
         ErlNifBinary key_bin;
         if (!enif_inspect_binary(env, slot_key, &key_bin)) {
-            enif_map_iterator_destroy(env, &iter);
             return false;
         }
 
         const ERL_NIF_TERM *delta_elems;
         int delta_arity;
         if (!enif_get_tuple(env, slot_delta, &delta_arity, &delta_elems) || delta_arity != 2) {
-            enif_map_iterator_destroy(env, &iter);
             return false;
         }
 
-        merkletree *mt = materialize_storage(entry);
         bin_t key(key_bin.data, key_bin.data + key_bin.size);
-        uint256_t current = read_storage_slot(mt, key);
+        pair_t lookup(std::move(key));
+        pair_t *pair = mt->shared_state->tree.get_item(lookup);
+        uint256_t current = pair == nullptr ? uint256_t() : pair->value;
         if (!storage_values_equal(env, delta_elems[0], current)) {
-            enif_map_iterator_destroy(env, &iter);
             return false;
         }
 
         uint256_t new_value;
         if (!get_storage_value_from_term(env, delta_elems[1], new_value)) {
-            enif_map_iterator_destroy(env, &iter);
             return false;
         }
 
-        write_storage_slot(entry, key, new_value);
+        if (!made_writable) {
+            make_writeable_locked(mt, tree_lock);
+            made_writable = true;
+        }
+        lookup.value = new_value;
+        mt->shared_state->tree.insert_item(lookup);
 
-        enif_map_iterator_next(env, &iter);
+        enif_map_iterator_next(env, &iter_guard.iter);
     }
 
-    enif_map_iterator_destroy(env, &iter);
+    entry.compact_storage.reset();
     return true;
 }
 
@@ -1799,19 +1897,26 @@ account_map_apply_difference(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]
         ERL_NIF_TERM report = elems[1];
 
         ERL_NIF_TERM state_term;
-        if (map_get_atom(env, report, "state", state_term)) {
+        if (enif_get_map_value(env, report, atom_state, &state_term)) {
             if (!apply_storage_delta(env, entry, state_term)) {
                 return make_apply_error(env, "mismatch");
             }
         }
 
-        static const char *fields[] = {"nonce", "balance", "code", nullptr};
-        for (int f = 0; fields[f] != nullptr; f++) {
-            ERL_NIF_TERM delta_term;
-            if (map_get_atom(env, report, fields[f], delta_term)) {
-                if (!apply_field_delta(env, entry, fields[f], delta_term)) {
-                    return make_apply_error(env, "mismatch");
-                }
+        ERL_NIF_TERM delta_term;
+        if (enif_get_map_value(env, report, atom_nonce, &delta_term)) {
+            if (!apply_field_delta(env, entry, "nonce", delta_term)) {
+                return make_apply_error(env, "mismatch");
+            }
+        }
+        if (enif_get_map_value(env, report, atom_balance, &delta_term)) {
+            if (!apply_field_delta(env, entry, "balance", delta_term)) {
+                return make_apply_error(env, "mismatch");
+            }
+        }
+        if (enif_get_map_value(env, report, atom_code, &delta_term)) {
+            if (!apply_field_delta(env, entry, "code", delta_term)) {
+                return make_apply_error(env, "mismatch");
             }
         }
 
@@ -1856,27 +1961,40 @@ account_map_storage_put_map(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 
         AccountEntry &entry = ensure_account_entry(am->shared, addr);
         ERL_NIF_TERM kv_head, kv_tail = elems[1];
-        size_t j = 0;
-        while (enif_get_list_cell(env, kv_tail, &kv_head, &kv_tail)) {
-            j++;
-            const ERL_NIF_TERM *kv_elems;
-            int kv_arity;
-            if (!enif_get_tuple(env, kv_head, &kv_arity, &kv_elems) || kv_arity != 2) {
-                return enif_make_badarg(env);
-            }
+        if (!enif_is_empty_list(env, kv_tail)) {
+            merkletree *mt = nullptr;
+            std::unique_ptr<Lock> tree_lock;
+            size_t j = 0;
+            while (enif_get_list_cell(env, kv_tail, &kv_head, &kv_tail)) {
+                j++;
+                const ERL_NIF_TERM *kv_elems;
+                int kv_arity;
+                if (!enif_get_tuple(env, kv_head, &kv_arity, &kv_elems) || kv_arity != 2) {
+                    return enif_make_badarg(env);
+                }
 
-            ErlNifBinary key_bin, value_bin;
-            if (!enif_inspect_binary(env, kv_elems[0], &key_bin) || key_bin.size != 32) {
-                return enif_make_badarg(env);
-            }
-            if (!enif_inspect_binary(env, kv_elems[1], &value_bin) || value_bin.size != 32) {
-                return enif_make_badarg(env);
-            }
+                ErlNifBinary key_bin, value_bin;
+                if (!enif_inspect_binary(env, kv_elems[0], &key_bin) || key_bin.size != 32) {
+                    return enif_make_badarg(env);
+                }
+                if (!enif_inspect_binary(env, kv_elems[1], &value_bin) || value_bin.size != 32) {
+                    return enif_make_badarg(env);
+                }
 
-            bin_t key(key_bin.data, key_bin.data + key_bin.size);
-            uint256_t value((const char *)value_bin.data);
-            write_storage_slot(entry, key, value);
-            nif_loop_progress(env, j);
+                if (mt == nullptr) {
+                    mt = materialize_storage(entry);
+                    tree_lock = std::make_unique<Lock>(mt);
+                    make_writeable_locked(mt, *tree_lock);
+                }
+
+                bin_t key(key_bin.data, key_bin.data + key_bin.size);
+                uint256_t value((const char *)value_bin.data);
+                mt->shared_state->tree.insert_item(key, value);
+                nif_loop_progress(env, j);
+            }
+            if (mt != nullptr) {
+                entry.compact_storage.reset();
+            }
         }
 
         update_state_trie_for_entry(am->shared, addr, entry, hash_ctx);
@@ -2178,7 +2296,7 @@ account_map_storage_roots(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     }
     uint256_t computed_root = temp.root_hash();
     {
-        std::lock_guard<std::mutex> rlock(entry.compact_storage->root_mtx);
+        std::lock_guard<std::mutex> root_lock(entry.compact_storage->root_mtx);
         if (!entry.compact_storage->has_root) {
             entry.compact_storage->root_hash = computed_root;
             entry.compact_storage->has_root = true;
@@ -2253,15 +2371,6 @@ struct PendingStateItem {
     uint256_t hash;
 };
 
-static bool map_get_atom(ErlNifEnv *env, ERL_NIF_TERM map, const char *key, ERL_NIF_TERM &out)
-{
-    ERL_NIF_TERM key_term;
-    if (!enif_make_existing_atom(env, key, &key_term, ERL_NIF_LATIN1)) {
-        return false;
-    }
-    return enif_get_map_value(env, map, key_term, &out);
-}
-
 static bool parse_compact_storage(ErlNifEnv *env, ERL_NIF_TERM storage_term,
         AccountEntry &entry)
 {
@@ -2286,26 +2395,30 @@ static bool parse_compact_storage(ErlNifEnv *env, ERL_NIF_TERM storage_term,
         if (enif_get_atom(env, elems[0], atom, sizeof(atom), ERL_NIF_LATIN1) &&
             (strcmp(atom, "MapMerkleTree") == 0 ||
              strcmp(atom, "Elixir.MapMerkleTree") == 0)) {
+            size_t map_sz = 0;
+            if (!enif_get_map_size(env, elems[2], &map_sz)) {
+                return false;
+            }
+            entry.compact_storage->slots.reserve(map_sz);
             ERL_NIF_TERM key, value;
-            ErlNifMapIterator iter;
-            enif_map_iterator_create(env, elems[2], &iter, ERL_NIF_MAP_ITERATOR_FIRST);
+            MapIteratorGuard iter_guard(env);
+            if (!iter_guard.create(elems[2], ERL_NIF_MAP_ITERATOR_FIRST)) {
+                return false;
+            }
 
-            while (enif_map_iterator_get_pair(env, &iter, &key, &value)) {
+            while (enif_map_iterator_get_pair(env, &iter_guard.iter, &key, &value)) {
                 ErlNifBinary key_binary, value_binary;
                 if (!enif_inspect_binary(env, key, &key_binary) ||
                     !enif_inspect_binary(env, value, &value_binary)) {
-                    enif_map_iterator_destroy(env, &iter);
                     return false;
                 }
                 StorageSlot slot;
                 if (!decode_storage_slot(key_binary, value_binary, slot)) {
-                    enif_map_iterator_destroy(env, &iter);
                     return false;
                 }
                 entry.compact_storage->slots.push_back(std::move(slot));
-                enif_map_iterator_next(env, &iter);
+                enif_map_iterator_next(env, &iter_guard.iter);
             }
-            enif_map_iterator_destroy(env, &iter);
             normalize_compact_slots(entry.compact_storage->slots);
             return true;
         }
@@ -2348,15 +2461,15 @@ static bool parse_compact_account(ErlNifEnv *env, ERL_NIF_TERM account_term,
     }
 
     ERL_NIF_TERM nonce_term, balance_term, storage_term, code_term;
-    if (!map_get_atom(env, account_term, "nonce", nonce_term) ||
-        !map_get_atom(env, account_term, "balance", balance_term) ||
-        !map_get_atom(env, account_term, "storage_root", storage_term) ||
-        !map_get_atom(env, account_term, "code", code_term)) {
+    if (!enif_get_map_value(env, account_term, atom_nonce, &nonce_term) ||
+        !enif_get_map_value(env, account_term, atom_balance, &balance_term) ||
+        !enif_get_map_value(env, account_term, atom_storage_root, &storage_term) ||
+        !enif_get_map_value(env, account_term, atom_code, &code_term)) {
         return false;
     }
 
     ERL_NIF_TERM root_hash_term;
-    if (map_get_atom(env, account_term, "root_hash", root_hash_term)) {
+    if (enif_get_map_value(env, account_term, atom_root_hash, &root_hash_term)) {
         if (!enif_is_atom(env, root_hash_term)) {
             ErlNifBinary root_bin;
             if (!enif_inspect_binary(env, root_hash_term, &root_bin) || root_bin.size != 32) {
@@ -2368,7 +2481,7 @@ static bool parse_compact_account(ErlNifEnv *env, ERL_NIF_TERM account_term,
     }
 
     ERL_NIF_TERM code_hash_term;
-    if (map_get_atom(env, account_term, "code_hash", code_hash_term)) {
+    if (enif_get_map_value(env, account_term, atom_code_hash, &code_hash_term)) {
         if (!enif_is_atom(env, code_hash_term)) {
             ErlNifBinary code_hash_bin;
             if (!enif_inspect_binary(env, code_hash_term, &code_hash_bin) ||
@@ -2394,17 +2507,6 @@ static bool parse_compact_account(ErlNifEnv *env, ERL_NIF_TERM account_term,
 
     out.entry.nonce = (uint64_t)nonce;
     return parse_compact_storage(env, storage_term, out.entry);
-}
-
-static ERL_NIF_TERM uncompact_state_fail(ErlNifEnv *env, ErlNifMapIterator *iter, accountmap *am)
-{
-    if (iter) {
-        enif_map_iterator_destroy(env, iter);
-    }
-    if (am) {
-        enif_release_resource(am);
-    }
-    return enif_make_badarg(env);
 }
 
 static void batch_insert_state_items(merkletree *state_store, std::vector<PendingStateItem> &items)
@@ -2440,7 +2542,7 @@ static bool append_uncompacted_account(ErlNifEnv *env, accountmap *am, AccountHa
     if (!hash_ctx.compute(entry, storage_root_override, code_hash_override, account_hash)) {
         return false;
     }
-    am->shared->accounts[addr] = std::move(entry);
+    am->shared->accounts.insert_or_assign(addr, std::move(entry));
     pending_state.push_back({addr, account_hash});
     nif_loop_progress(env, i);
     return true;
@@ -2449,56 +2551,65 @@ static bool append_uncompacted_account(ErlNifEnv *env, accountmap *am, AccountHa
 // Build storage items map for compact export without materializing compact_storage
 // into a live trie when possible.
 static bool build_compact_storage_items(ErlNifEnv *env, const AccountEntry &entry,
-        ERL_NIF_TERM &out_map, size_t &out_size, size_t progress_base)
+        ERL_NIF_TERM &out_map, size_t &out_size, size_t progress_base,
+        std::vector<ERL_NIF_TERM> &tmp_keys, std::vector<ERL_NIF_TERM> &tmp_vals)
 {
     out_size = 0;
-    out_map = enif_make_new_map(env);
+    tmp_keys.clear();
+    tmp_vals.clear();
 
     if (entry.storage != nullptr) {
         Lock lock(entry.storage);
         size_t i = 0;
-        bool ok = true;
         entry.storage->shared_state->tree.each([&](pair_t &pair) {
-            if (!ok) {
-                return;
-            }
             i++;
-            ERL_NIF_TERM key_term = make_binary(env, pair.key.data(), pair.key.size());
-            ERL_NIF_TERM value_term = make_binary(env, pair.value.data(), 32);
-            ERL_NIF_TERM new_map;
-            if (!enif_make_map_put(env, out_map, key_term, value_term, &new_map)) {
-                ok = false;
-                return;
-            }
-            out_map = new_map;
+            tmp_keys.push_back(make_binary(env, pair.key.data(), pair.key.size()));
+            tmp_vals.push_back(make_binary(env, pair.value.data(), 32));
             nif_loop_progress(env, progress_base + i);
         });
         out_size = i;
-        return ok;
+        if (i == 0) {
+            out_map = enif_make_new_map(env);
+            return true;
+        }
+        return enif_make_map_from_arrays(env, tmp_keys.data(), tmp_vals.data(), i, &out_map) != 0;
     }
 
     if (entry.compact_storage && !entry.compact_storage->slots.empty()) {
+        const auto &slots = entry.compact_storage->slots;
+        tmp_keys.reserve(slots.size());
+        tmp_vals.reserve(slots.size());
         size_t i = 0;
-        for (auto &slot : entry.compact_storage->slots) {
+        for (const auto &slot : slots) {
             i++;
-            ERL_NIF_TERM key_term = make_binary(env, slot.key.data(), 32);
-            ERL_NIF_TERM value_term = make_binary(env, slot.value.data(), 32);
-            ERL_NIF_TERM new_map;
-            if (!enif_make_map_put(env, out_map, key_term, value_term, &new_map)) {
-                return false;
-            }
-            out_map = new_map;
+            tmp_keys.push_back(make_binary(env, (uint8_t *)slot.key.value, 32));
+            tmp_vals.push_back(make_binary(env, (uint8_t *)slot.value.value, 32));
             nif_loop_progress(env, progress_base + i);
         }
         out_size = i;
+        if (enif_make_map_from_arrays(env, tmp_keys.data(), tmp_vals.data(), i, &out_map) != 0) {
+            return true;
+        }
+        // Fallback if a legacy raw slot list contained duplicate keys.
+        out_map = enif_make_new_map(env);
+        for (size_t k = 0; k < i; k++) {
+            ERL_NIF_TERM new_map;
+            if (!enif_make_map_put(env, out_map, tmp_keys[k], tmp_vals[k], &new_map)) {
+                return false;
+            }
+            out_map = new_map;
+            nif_loop_progress(env, progress_base + i + k + 1);
+        }
         return true;
     }
 
+    out_map = enif_make_new_map(env);
     return true;
 }
 
 static bool make_compact_account_term(ErlNifEnv *env, AccountEntry &entry,
-        size_t progress_base, ERL_NIF_TERM &out)
+        size_t progress_base, ERL_NIF_TERM &out,
+        std::vector<ERL_NIF_TERM> &tmp_keys, std::vector<ERL_NIF_TERM> &tmp_vals)
 {
     uint256_t storage_root;
     if (!storage_root_hash_for_entry(env, entry, storage_root, progress_base)) {
@@ -2507,23 +2618,24 @@ static bool make_compact_account_term(ErlNifEnv *env, AccountEntry &entry,
 
     ERL_NIF_TERM items_map;
     size_t item_count = 0;
-    if (!build_compact_storage_items(env, entry, items_map, item_count, progress_base)) {
+    if (!build_compact_storage_items(env, entry, items_map, item_count, progress_base,
+            tmp_keys, tmp_vals)) {
         return false;
     }
 
     ERL_NIF_TERM storage_root_term;
     if (item_count == 0) {
-        storage_root_term = make_atom(env, "nil");
+        storage_root_term = atom_nil;
     } else {
         // Match Elixir `{MapMerkleTree, [], items}` (module atom Elixir.MapMerkleTree).
         storage_root_term = enif_make_tuple3(env,
-                make_atom(env, "Elixir.MapMerkleTree"),
+                atom_map_merkle_tree,
                 enif_make_list(env, 0),
                 items_map);
     }
 
     ERL_NIF_TERM code_term =
-        entry.code.empty() ? make_atom(env, "nil")
+        entry.code.empty() ? atom_nil
                            : make_binary(env, (uint8_t *)entry.code.data(), entry.code.size());
 
     uint256_t code_hash;
@@ -2536,26 +2648,28 @@ static bool make_compact_account_term(ErlNifEnv *env, AccountEntry &entry,
     // Shape matches Chain.State.compact / CAccountMap.compact and parse_compact_account:
     // %Chain.Account{nonce, balance, storage_root, code, map_backed: false}
     // plus :root_hash and :code_hash.
-    ERL_NIF_TERM keys[8];
-    ERL_NIF_TERM values[8];
-    keys[0] = make_atom(env, "__struct__");
-    values[0] = make_atom(env, "Elixir.Chain.Account");
-    keys[1] = make_atom(env, "nonce");
-    values[1] = enif_make_uint64(env, entry.nonce);
-    keys[2] = make_atom(env, "balance");
-    values[2] = balance_to_term(env, entry.balance);
-    keys[3] = make_atom(env, "storage_root");
-    values[3] = storage_root_term;
-    keys[4] = make_atom(env, "code");
-    values[4] = code_term;
-    keys[5] = make_atom(env, "map_backed");
-    values[5] = make_atom(env, "false");
-    keys[6] = make_atom(env, "root_hash");
-    values[6] = make_binary(env, storage_root.data(), 32);
-    keys[7] = make_atom(env, "code_hash");
-    values[7] = make_binary(env, code_hash.data(), 32);
+    ERL_NIF_TERM keys[8] = {
+        atom_struct,
+        atom_nonce,
+        atom_balance,
+        atom_storage_root,
+        atom_code,
+        atom_map_backed,
+        atom_root_hash,
+        atom_code_hash
+    };
+    ERL_NIF_TERM values[8] = {
+        atom_chain_account,
+        enif_make_uint64(env, entry.nonce),
+        balance_to_term(env, entry.balance),
+        storage_root_term,
+        code_term,
+        atom_false,
+        make_binary(env, storage_root.data(), 32),
+        make_binary(env, code_hash.data(), 32)
+    };
 
-    return enif_make_map_from_arrays(env, keys, values, 8, &out);
+    return enif_make_map_from_arrays(env, keys, values, 8, &out) != 0;
 }
 
 static ERL_NIF_TERM
@@ -2570,22 +2684,34 @@ account_map_compact(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     // Read-only: OK on frozen maps; do not require writable.
     AccountMapLock lock(am);
 
-    ERL_NIF_TERM result = enif_make_new_map(env);
+    const size_t n = am->shared->accounts.size();
+    std::vector<ERL_NIF_TERM> out_keys;
+    std::vector<ERL_NIF_TERM> out_vals;
+    std::vector<ERL_NIF_TERM> tmp_keys;
+    std::vector<ERL_NIF_TERM> tmp_vals;
+    out_keys.reserve(n);
+    out_vals.reserve(n);
 
     size_t i = 0;
     for (auto &kv : am->shared->accounts) {
         i++;
         ERL_NIF_TERM addr = make_binary(env, (uint8_t *)kv.first.value, 20);
         ERL_NIF_TERM account;
-        if (!make_compact_account_term(env, kv.second, i * kNifTimesliceInterval, account)) {
+        if (!make_compact_account_term(env, kv.second, i * kNifTimesliceInterval, account,
+                tmp_keys, tmp_vals)) {
             return enif_make_badarg(env);
         }
-        ERL_NIF_TERM new_map;
-        if (!enif_make_map_put(env, result, addr, account, &new_map)) {
-            return enif_make_badarg(env);
-        }
-        result = new_map;
+        out_keys.push_back(addr);
+        out_vals.push_back(account);
         nif_loop_progress(env, i);
+    }
+
+    ERL_NIF_TERM result;
+    if (n == 0) {
+        return enif_make_new_map(env);
+    }
+    if (!enif_make_map_from_arrays(env, out_keys.data(), out_vals.data(), out_keys.size(), &result)) {
+        return enif_make_badarg(env);
     }
     return result;
 }
@@ -2599,6 +2725,8 @@ account_map_uncompact_state(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     bool from_resource = enif_get_resource(env, argv[0], accountmap_type, (void **)&input_am);
 
     accountmap *am = (accountmap*)enif_alloc_resource(accountmap_type, sizeof(accountmap));
+    am->shared = nullptr;
+    ResourceGuard<accountmap> am_guard(am);
     am->shared = new SharedAccountMap();
 
     size_t expected = 0;
@@ -2607,11 +2735,9 @@ account_map_uncompact_state(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         expected = input_am->shared->accounts.size();
     } else if (enif_is_map(env, argv[0])) {
         if (!enif_get_map_size(env, argv[0], &expected)) {
-            enif_release_resource(am);
             return enif_make_badarg(env);
         }
     } else {
-        enif_release_resource(am);
         return enif_make_badarg(env);
     }
 
@@ -2629,28 +2755,30 @@ account_map_uncompact_state(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
             AccountEntry entry = kv.second;
             if (!append_uncompacted_account(env, am, scratch.hash_ctx, pending_state, kv.first, entry,
                     nullptr, nullptr, i)) {
-                return uncompact_state_fail(env, nullptr, am);
+                return enif_make_badarg(env);
             }
         }
     } else {
         ERL_NIF_TERM key, value;
-        ErlNifMapIterator iter;
-        enif_map_iterator_create(env, argv[0], &iter, ERL_NIF_MAP_ITERATOR_FIRST);
+        MapIteratorGuard iter_guard(env);
+        if (!iter_guard.create(argv[0], ERL_NIF_MAP_ITERATOR_FIRST)) {
+            return enif_make_badarg(env);
+        }
 
-        while (enif_map_iterator_get_pair(env, &iter, &key, &value)) {
+        while (enif_map_iterator_get_pair(env, &iter_guard.iter, &key, &value)) {
             i++;
             uint160_t addr;
             if (!get_address(env, key, addr)) {
-                return uncompact_state_fail(env, &iter, am);
+                return enif_make_badarg(env);
             }
 
             ParsedCompactAccount parsed;
             if (!parse_compact_account(env, value, parsed, scratch.code_buf)) {
-                return uncompact_state_fail(env, &iter, am);
+                return enif_make_badarg(env);
             }
 
             if (parsed.has_compact_root_hash && parsed.entry.compact_storage) {
-                std::lock_guard<std::mutex> rlock(parsed.entry.compact_storage->root_mtx);
+                std::lock_guard<std::mutex> root_lock(parsed.entry.compact_storage->root_mtx);
                 parsed.entry.compact_storage->root_hash = parsed.compact_root_hash;
                 parsed.entry.compact_storage->has_root = true;
             }
@@ -2661,12 +2789,11 @@ account_map_uncompact_state(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
                 parsed.has_compact_code_hash ? &parsed.compact_code_hash : nullptr;
             if (!append_uncompacted_account(env, am, scratch.hash_ctx, pending_state, addr,
                     parsed.entry, storage_root_override, code_hash_override, i)) {
-                return uncompact_state_fail(env, &iter, am);
+                return enif_make_badarg(env);
             }
 
-            enif_map_iterator_next(env, &iter);
+            enif_map_iterator_next(env, &iter_guard.iter);
         }
-        enif_map_iterator_destroy(env, &iter);
     }
 
     batch_insert_state_items(am->shared->state_trie, pending_state);
@@ -2678,7 +2805,7 @@ account_map_uncompact_state(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     }
 
     ERL_NIF_TERM am_term = enif_make_resource(env, am);
-    enif_release_resource(am);
+    am_guard.reset();
     ERL_NIF_TERM hash_term = make_binary(env, state_root.data(), 32);
     return enif_make_tuple2(env, am_term, hash_term);
 }
@@ -2725,6 +2852,20 @@ on_load(ErlNifEnv* env, void** /*priv*/, ERL_NIF_TERM /*info*/)
         Lock lock(empty_storage_tree);
         empty_storage_root = empty_storage_tree->shared_state->tree.root_hash();
     }
+
+    atom_nil = make_atom(env, "nil");
+    atom_false = make_atom(env, "false");
+    atom_struct = make_atom(env, "__struct__");
+    atom_chain_account = make_atom(env, "Elixir.Chain.Account");
+    atom_map_merkle_tree = make_atom(env, "Elixir.MapMerkleTree");
+    atom_nonce = make_atom(env, "nonce");
+    atom_balance = make_atom(env, "balance");
+    atom_storage_root = make_atom(env, "storage_root");
+    atom_code = make_atom(env, "code");
+    atom_map_backed = make_atom(env, "map_backed");
+    atom_root_hash = make_atom(env, "root_hash");
+    atom_code_hash = make_atom(env, "code_hash");
+    atom_state = make_atom(env, "state");
     return 0;
 }
 
@@ -2738,28 +2879,39 @@ static int on_upgrade(ErlNifEnv* /*env*/, void** /*priv*/, void** /*old_priv_dat
     return 0;
 }
 
+template <ERL_NIF_TERM (*Fn)(ErlNifEnv *, int, const ERL_NIF_TERM[])>
+static ERL_NIF_TERM nif_guard(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
+{
+    try {
+        return Fn(env, argc, argv);
+    } catch (const std::exception &) {
+        return enif_make_badarg(env);
+    }
+}
+
 static ErlNifFunc nif_funcs[] = {
     {"count_zeros", 1, merkletree_count_zeros, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"malloc_trim_raw", 0, merkletree_malloc_trim, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"nif_stats_raw", 0, merkletree_nif_stats, 0},
-    {"account_map_new", 0, account_map_new, 0},
-    {"account_map_clone", 1, account_map_clone, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"account_map_lock", 1, account_map_lock, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"account_map_get", 2, account_map_get, 0},
-    {"account_map_put", 6, account_map_put, 0},
-    {"account_map_delete", 2, account_map_delete, 0},
-    {"account_map_root_hash", 1, account_map_root_hash, 0},
-    {"account_map_state_roots", 1, account_map_state_roots, 0},
-    {"account_map_size", 1, account_map_size, 0},
-    {"account_map_to_list", 1, account_map_to_list, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"account_map_difference_full", 2, account_map_difference_full, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"account_map_apply_difference", 2, account_map_apply_difference, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"account_map_compact", 1, account_map_compact, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"account_map_uncompact_state", 1, account_map_uncompact_state, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"account_map_storage_put_map", 2, account_map_storage_put_map, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"account_map_storage", 3, account_map_storage, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"account_map_storage_roots", 2, account_map_storage_roots, 0},
-    {"account_map_proof", 2, account_map_proof, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"account_map_proof", 3, account_map_proof, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_new", 0, nif_guard<account_map_new>, 0},
+    {"account_map_clone", 1, nif_guard<account_map_clone>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_lock", 1, nif_guard<account_map_lock>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_get", 2, nif_guard<account_map_get>, 0},
+    {"account_map_put", 6, nif_guard<account_map_put>, 0},
+    {"account_map_delete", 2, nif_guard<account_map_delete>, 0},
+    {"account_map_root_hash", 1, nif_guard<account_map_root_hash>, 0},
+    {"account_map_state_roots", 1, nif_guard<account_map_state_roots>, 0},
+    {"account_map_size", 1, nif_guard<account_map_size>, 0},
+    {"account_map_to_list", 1, nif_guard<account_map_to_list>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_difference_full", 2, nif_guard<account_map_difference_full>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_apply_difference", 2, nif_guard<account_map_apply_difference>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_compact", 1, nif_guard<account_map_compact>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_uncompact_state", 1, nif_guard<account_map_uncompact_state>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_storage_put_map", 2, nif_guard<account_map_storage_put_map>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_storage", 3, nif_guard<account_map_storage>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_storage_roots", 2, nif_guard<account_map_storage_roots>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_proof", 2, nif_guard<account_map_proof>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"account_map_proof", 3, nif_guard<account_map_proof>, ERL_NIF_DIRTY_JOB_CPU_BOUND},
 };
 
 ERL_NIF_INIT(Elixir.CMerkleTree, nif_funcs, on_load, on_reload, on_upgrade, NULL)
