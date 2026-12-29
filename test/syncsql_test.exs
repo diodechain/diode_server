@@ -407,4 +407,111 @@ defmodule SyncSqlTest do
     assert Process.alive?(Process.whereis(SyncSql))
     assert map_size(:sys.get_state(SyncSql).cache) == 0
   end
+
+  test "R2-F1: persisted parent_hash cycle A <-> B terminates promptly without wedging SyncSql" do
+    ha = :crypto.hash(:sha256, "r2f1_a")
+    hb = :crypto.hash(:sha256, "r2f1_b")
+    ba = make_block(1000, ha, hb)
+    bb = make_block(1001, hb, ha)
+
+    SyncSql.search_parent(ba)
+    %{worker: worker} = :sys.get_state(SyncSql)
+    send(worker, {:flush, self()})
+    assert_receive :flush_done, 5_000
+
+    task = Task.async(fn -> SyncSql.search_parent(bb) end)
+    assert {:ok, res} = Task.yield(task, 2_000)
+    assert %Chain.Block{} = res
+    assert Process.alive?(Process.whereis(SyncSql))
+  end
+
+  test "R2-F2: resolve query plan drives from parents_of to blocks PK lookup (CROSS JOIN)" do
+    ha = :crypto.hash(:sha256, "qp_a")
+    hb = :crypto.hash(:sha256, "qp_b")
+
+    plan =
+      Sql.query!(
+        SyncSql,
+        """
+        EXPLAIN QUERY PLAN
+        WITH RECURSIVE parents_of(n, num, depth) AS (
+          VALUES(?1, ?4, 0)
+          UNION ALL
+          SELECT b.parent_hash, b.number, p.depth + 1
+          FROM parents_of p
+          CROSS JOIN blocks b ON b.hash = p.n
+          WHERE b.parent_hash IS NOT NULL
+            AND b.number >= ?2
+            AND b.number < p.num
+            AND p.depth < ?3
+        )
+        SELECT b.hash AS hash
+        FROM parents_of p
+        CROSS JOIN blocks b ON b.hash = p.n
+        ORDER BY b.number ASC
+        """,
+        bind: [hb, 0, 100, 1002]
+      )
+      |> Enum.map_join("\n", fn row -> to_string(row[:detail]) end)
+
+    assert plan =~ "SCAN p"
+    assert plan =~ "SEARCH b USING INDEX sqlite_autoindex_blocks_1"
+    refute plan =~ "SCAN b USING INDEX idx_blocks_number"
+    assert is_binary(ha)
+  end
+
+  test "R2-F3: clean_before skips synchronous deletes while indexes_ready is false" do
+    assert SyncSql.indexes_ready?() == true
+    :sys.replace_state(SyncSql, fn st -> %{st | indexes_ready: false} end)
+
+    try do
+      assert SyncSql.indexes_ready?() == false
+      assert :ok = SyncSql.clean_before(999_999)
+    after
+      :sys.replace_state(SyncSql, fn st -> %{st | indexes_ready: true} end)
+    end
+  end
+
+  test "R2-F5: fetch_ancestor_within_depth CTE stops on equal-number cycle" do
+    ha = :crypto.hash(:sha256, "r2f5_a")
+    hb = :crypto.hash(:sha256, "r2f5_b")
+    ba = make_block(1000, ha, hb)
+    bb = make_block(1000, hb, ha)
+
+    Sql.with_transaction(SyncSql, fn db ->
+      Enum.each([ba, bb], fn blk ->
+        Sql.query!(
+          db,
+          "INSERT OR IGNORE INTO blocks (hash, parent_hash, number, data) VALUES(?1, ?2, ?3, ?4)",
+          bind: [
+            Block.hash(blk),
+            Block.parent_hash(blk),
+            Block.number(blk),
+            BertInt.encode_zstd!(blk, 1)
+          ]
+        )
+      end)
+    end)
+
+    rows =
+      Sql.query!(
+        SyncSql,
+        """
+        WITH RECURSIVE parents_of(n, num, depth) AS (
+          SELECT b.hash, b.number + 1, 0 FROM blocks b WHERE b.hash = ?1
+          UNION ALL
+          SELECT b.parent_hash, b.number, p.depth + 1
+          FROM parents_of p
+          CROSS JOIN blocks b ON b.hash = p.n
+          WHERE b.parent_hash IS NOT NULL
+            AND b.number < p.num
+            AND p.depth < ?2
+        )
+        SELECT n, num, depth FROM parents_of
+        """,
+        bind: [ha, 10_000]
+      )
+
+    assert length(rows) == 2
+  end
 end

@@ -18,7 +18,12 @@ defmodule Model.SyncSql do
   @sync_zstd_level 1
   @async_index_rowid_threshold 100_000
 
-  defstruct queue: %{}, worker: nil, cache: %{}, cache_order: :queue.new(), cache_size: 0
+  defstruct queue: %{},
+            worker: nil,
+            cache: %{},
+            cache_order: :queue.new(),
+            cache_size: 0,
+            indexes_ready: true
 
   defp query!(sql, params) do
     Sql.query!(__MODULE__, sql, bind: params)
@@ -47,13 +52,13 @@ defmodule Model.SyncSql do
       []
     )
 
-    ensure_indexes()
+    indexes_ready = ensure_indexes()
 
     # Never full-scan/decode the entire sync.sq3 table on startup (a 18+ GB table
     # OOMs/hangs BEAM). Invalid wire blocks are rejected on insert, skipped on
     # resolve, and can be purged on demand in bounded rowid batches via
     # purge_blocks_without_miner_signature/0.
-    {:ok, %SyncSql{worker: spawn_link(&worker/0)}}
+    {:ok, %SyncSql{worker: spawn_link(&worker/0), indexes_ready: indexes_ready}}
   end
 
   defp ensure_indexes() do
@@ -65,7 +70,9 @@ defmodule Model.SyncSql do
       ]
       |> Enum.reject(fn {name, _sql} -> index_exists?(name) end)
 
-    if missing != [] do
+    if missing == [] do
+      true
+    else
       max_rowid =
         case query!("SELECT MAX(rowid) AS max_rowid FROM blocks", []) do
           [[max_rowid: n]] when is_integer(n) -> n
@@ -74,12 +81,14 @@ defmodule Model.SyncSql do
 
       if max_rowid > @async_index_rowid_threshold do
         Logger.info(
-          "SyncSql: building #{length(missing)} missing index(es) asynchronously (max_rowid=#{max_rowid})"
+          "SyncSql: scheduling #{length(missing)} missing index(es) on dedicated connection (max_rowid=#{max_rowid})"
         )
 
-        spawn(fn -> build_indexes_sequentially(missing) end)
+        Process.send_after(self(), {:build_async_indexes, missing}, 1_000)
+        false
       else
-        build_indexes_sequentially(missing)
+        build_indexes_sequentially(__MODULE__, missing)
+        true
       end
     end
   end
@@ -88,12 +97,26 @@ defmodule Model.SyncSql do
     query!("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1 LIMIT 1", [name]) != []
   end
 
-  defp build_indexes_sequentially(indexes) do
+  defp build_indexes_sequentially(db, indexes) do
     Enum.each(indexes, fn {name, sql} ->
       Logger.info("SyncSql: creating index #{name}...")
-      Sql.query!(__MODULE__, sql, [])
+      Sql.query!(db, sql, [])
       Logger.info("SyncSql: index #{name} ready")
     end)
+  end
+
+  defp build_async_indexes(missing) do
+    path = Diode.data_dir("sync.sq3") |> to_charlist()
+    {:ok, conn} = Sqlitex.Server.start_link(path, db_timeout: :infinity)
+
+    try do
+      Sql.query!(conn, "PRAGMA journal_mode = WAL", [])
+      Sql.query!(conn, "PRAGMA busy_timeout = 5000", [])
+      build_indexes_sequentially(conn, missing)
+      :ok
+    after
+      GenServer.stop(conn)
+    end
   end
 
   def handle_cast({:done_batch, hashes}, state = %SyncSql{queue: queue}) do
@@ -106,6 +129,30 @@ defmodule Model.SyncSql do
 
   def handle_cast(:clear_cache, %SyncSql{} = state) do
     {:noreply, %SyncSql{state | cache: %{}, cache_order: :queue.new(), cache_size: 0}}
+  end
+
+  def handle_info({:build_async_indexes, missing}, %SyncSql{} = state) do
+    owner = self()
+
+    spawn(fn ->
+      try do
+        build_async_indexes(missing)
+        send(owner, :async_indexes_ready)
+      catch
+        kind, reason ->
+          Logger.error(
+            "SyncSql: async index build failed (#{inspect({kind, reason})}); retrying in 5s"
+          )
+
+          Process.send_after(owner, {:build_async_indexes, missing}, 5_000)
+      end
+    end)
+
+    {:noreply, state}
+  end
+
+  def handle_info(:async_indexes_ready, %SyncSql{} = state) do
+    {:noreply, %SyncSql{state | indexes_ready: true}}
   end
 
   @doc """
@@ -211,13 +258,24 @@ defmodule Model.SyncSql do
   end
 
   def clean_before(peaknumber) do
-    clean_before_loop(peaknumber)
+    if indexes_ready?() do
+      clean_before_loop(peaknumber)
 
-    if Process.whereis(__MODULE__) != nil do
-      GenServer.cast(__MODULE__, :clear_cache)
+      if Process.whereis(__MODULE__) != nil do
+        GenServer.cast(__MODULE__, :clear_cache)
+      end
+    else
+      Logger.info("SyncSql: skipping clean_before(#{peaknumber}) while indexes build")
     end
 
     :ok
+  end
+
+  def indexes_ready?() do
+    case Process.whereis(__MODULE__) do
+      nil -> true
+      _pid -> GenServer.call(__MODULE__, :indexes_ready?, :infinity)
+    end
   end
 
   defp clean_before_loop(peaknumber) do
@@ -287,8 +345,8 @@ defmodule Model.SyncSql do
           VALUES(?1, ?4, 0)
           UNION ALL
           SELECT b.parent_hash, b.number, p.depth + 1
-          FROM blocks b
-          INNER JOIN parents_of p ON b.hash = p.n
+          FROM parents_of p
+          CROSS JOIN blocks b ON b.hash = p.n
           WHERE b.parent_hash IS NOT NULL
             AND b.number >= ?2
             AND b.number < p.num
@@ -296,7 +354,7 @@ defmodule Model.SyncSql do
         )
         SELECT b.hash AS hash
         FROM parents_of p
-        INNER JOIN blocks b ON b.hash = p.n
+        CROSS JOIN blocks b ON b.hash = p.n
         ORDER BY b.number ASC
         """,
         [Chain.Block.hash(peak), min_num, max_depth, peak_num + 1]
@@ -305,8 +363,12 @@ defmodule Model.SyncSql do
     {:reply, ret, state}
   end
 
+  def handle_call(:indexes_ready?, _from, %SyncSql{indexes_ready: ready?} = state) do
+    {:reply, ready?, state}
+  end
+
   def handle_call({:search_parent, oblock}, _from, state) do
-    {block2, state} = search_parent(state, oblock, oblock)
+    {block2, state} = search_parent(state, oblock, oblock, %{})
     {:reply, block2, state}
   end
 
@@ -323,44 +385,59 @@ defmodule Model.SyncSql do
      %SyncSql{state | queue: queue, cache: %{}, cache_order: :queue.new(), cache_size: 0}}
   end
 
-  defp search_parent(%SyncSql{} = state, oblock, block) do
+  defp search_parent(%SyncSql{} = state, oblock, block, visited) do
     hash = Chain.Block.hash(block)
 
-    case Map.get(state.cache, hash) do
-      cached when cached != nil ->
-        if Chain.Block.hash(cached) != hash do
-          search_parent(state, oblock, cached)
-        else
-          {cached, state}
-        end
+    if Map.has_key?(visited, hash) do
+      {block, state}
+    else
+      visited = Map.put(visited, hash, true)
 
-      nil ->
-        parent_search_depth =
-          @parent_search_depth + rem(Chain.Block.number(block), @parent_search_depth)
+      case Map.get(state.cache, hash) do
+        cached when cached != nil ->
+          if Chain.Block.hash(cached) != hash and
+               not Map.has_key?(visited, Chain.Block.hash(cached)) do
+            search_parent(state, oblock, cached, visited)
+          else
+            {cached, state}
+          end
 
-        cond do
-          Map.has_key?(state.queue, hash) ->
-            top = queue_top(block, state.queue)
-            maybe_walk_db_parent(state, oblock, top, parent_search_depth)
+        nil ->
+          parent_search_depth =
+            @parent_search_depth + rem(Chain.Block.number(block), @parent_search_depth)
 
-          true ->
-            parent_hash = Chain.Block.parent_hash(block)
-            {has_self?, has_parent?} = db_exists_pair(hash, parent_hash)
+          cond do
+            Map.has_key?(state.queue, hash) ->
+              top = queue_top(block, state.queue, visited)
+              maybe_walk_db_parent(state, oblock, top, parent_search_depth, visited)
 
-            if has_self? do
-              walk_db_ancestor(state, oblock, hash, parent_search_depth)
-            else
-              search_parent_missing_in_db(
-                state,
-                oblock,
-                block,
-                hash,
-                has_parent?,
-                parent_hash,
-                parent_search_depth
-              )
-            end
-        end
+            true ->
+              parent_hash = Chain.Block.parent_hash(block)
+              {has_self?, has_parent?} = db_exists_pair(hash, parent_hash)
+
+              if has_self? do
+                # walk_db_ancestor marks `hash` visited itself
+                walk_db_ancestor(
+                  state,
+                  oblock,
+                  hash,
+                  parent_search_depth,
+                  Map.delete(visited, hash)
+                )
+              else
+                search_parent_missing_in_db(
+                  state,
+                  oblock,
+                  block,
+                  hash,
+                  has_parent?,
+                  parent_hash,
+                  parent_search_depth,
+                  visited
+                )
+              end
+          end
+      end
     end
   end
 
@@ -383,47 +460,60 @@ defmodule Model.SyncSql do
     end
   end
 
-  defp maybe_walk_db_parent(state, oblock, top, parent_search_depth) do
+  defp maybe_walk_db_parent(state, oblock, top, parent_search_depth, visited) do
     parent_hash = Chain.Block.parent_hash(top)
 
-    if block_exists_in_db?(parent_hash) do
-      walk_db_ancestor(state, oblock, parent_hash, parent_search_depth)
+    if parent_hash != nil and not Map.has_key?(visited, parent_hash) and
+         block_exists_in_db?(parent_hash) do
+      walk_db_ancestor(state, oblock, parent_hash, parent_search_depth, visited)
     else
       {top, state}
     end
   end
 
-  defp walk_db_ancestor(state, oblock, hash, parent_search_depth) do
-    case fetch_ancestor_within_depth(hash, parent_search_depth) do
-      nil ->
-        {oblock, state}
+  defp walk_db_ancestor(state, oblock, hash, parent_search_depth, visited) do
+    if Map.has_key?(visited, hash) do
+      {oblock, state}
+    else
+      visited = Map.put(visited, hash, true)
 
-      {ancestor, depth} ->
-        ancestor2 = queue_top(ancestor, state.queue)
+      case fetch_ancestor_within_depth(hash, parent_search_depth) do
+        nil ->
+          {oblock, state}
 
-        Logger.info(
-          "SyncSql: search_parent query found ancestor: #{Chain.Block.number(ancestor2)}"
-        )
+        {ancestor, depth} ->
+          ancestor2 = queue_top(ancestor, state.queue, visited)
+          ancestor2_hash = Chain.Block.hash(ancestor2)
 
-        # Never insert a self-loop (hash => block with the same hash) into state.cache.
-        state =
-          if depth > 0 and Chain.Block.hash(ancestor2) != hash and
-               rem(Chain.Block.number(ancestor2), 1000) == 0 do
-            put_cache(state, hash, ancestor2)
-          else
-            state
+          Logger.info(
+            "SyncSql: search_parent query found ancestor: #{Chain.Block.number(ancestor2)}"
+          )
+
+          # Never insert a self-loop or cycle back into a visited hash into state.cache.
+          state =
+            if depth > 0 and ancestor2_hash != hash and
+                 not Map.has_key?(visited, ancestor2_hash) and
+                 rem(Chain.Block.number(ancestor2), 1000) == 0 do
+              put_cache(state, hash, ancestor2)
+            else
+              state
+            end
+
+          cond do
+            Map.has_key?(visited, ancestor2_hash) ->
+              {ancestor2, state}
+
+            depth == parent_search_depth ->
+              search_parent(state, oblock, ancestor2, visited)
+
+            ancestor2 != ancestor ->
+              visited = Map.put(visited, ancestor2_hash, true)
+              maybe_walk_db_parent(state, oblock, ancestor2, parent_search_depth, visited)
+
+            true ->
+              {ancestor2, state}
           end
-
-        cond do
-          depth == parent_search_depth ->
-            search_parent(state, oblock, ancestor2)
-
-          ancestor2 != ancestor ->
-            maybe_walk_db_parent(state, oblock, ancestor2, parent_search_depth)
-
-          true ->
-            {ancestor2, state}
-        end
+      end
     end
   end
 
@@ -450,17 +540,20 @@ defmodule Model.SyncSql do
 
   defp fetch_ancestor_within_depth(hash, max_depth) do
     sql = """
-    WITH RECURSIVE parents_of(n, depth) AS (
-      VALUES(?1, 0)
+    WITH RECURSIVE parents_of(n, num, depth) AS (
+      SELECT b.hash, b.number + 1, 0 FROM blocks b WHERE b.hash = ?1
       UNION ALL
-      SELECT b.parent_hash, p.depth + 1
-      FROM blocks b, parents_of p
-      WHERE b.hash = p.n AND p.depth < ?2 AND b.parent_hash IS NOT NULL
+      SELECT b.parent_hash, b.number, p.depth + 1
+      FROM parents_of p
+      CROSS JOIN blocks b ON b.hash = p.n
+      WHERE b.parent_hash IS NOT NULL
+        AND b.number < p.num
+        AND p.depth < ?2
     ),
     picked AS (
       SELECT blocks.data AS data, parents_of.depth AS depth
-      FROM blocks
-      INNER JOIN parents_of ON blocks.hash = parents_of.n
+      FROM parents_of
+      CROSS JOIN blocks ON blocks.hash = parents_of.n
       ORDER BY blocks.number ASC
       LIMIT 1
     )
@@ -483,20 +576,22 @@ defmodule Model.SyncSql do
          hash,
          has_parent?,
          parent_hash,
-         parent_search_depth
+         parent_search_depth,
+         visited
        ) do
     if Chain.Block.miner_signature_valid?(block) do
       send(state.worker, {:insert_block, block})
       queue = Map.put(queue, hash, block)
       state = %SyncSql{state | queue: queue}
-      top = queue_top(block, queue)
+      top = queue_top(block, queue, visited)
 
       cond do
         top != block ->
-          maybe_walk_db_parent(state, oblock, top, parent_search_depth)
+          visited = Map.put(visited, Chain.Block.hash(top), true)
+          maybe_walk_db_parent(state, oblock, top, parent_search_depth, visited)
 
         has_parent? ->
-          walk_db_ancestor(state, oblock, parent_hash, parent_search_depth)
+          walk_db_ancestor(state, oblock, parent_hash, parent_search_depth, visited)
 
         true ->
           {top, state}
@@ -574,10 +669,20 @@ defmodule Model.SyncSql do
     end
   end
 
-  defp queue_top(block, queue) do
-    case Map.get(queue, Chain.Block.parent_hash(block)) do
-      nil -> block
-      parent -> queue_top(parent, queue)
+  defp queue_top(block, queue, visited) do
+    parent_hash = Chain.Block.parent_hash(block)
+
+    if Map.has_key?(visited, parent_hash) do
+      block
+    else
+      case Map.get(queue, parent_hash) do
+        nil ->
+          block
+
+        parent ->
+          visited = Map.put(visited, Chain.Block.hash(block), true)
+          queue_top(parent, queue, visited)
+      end
     end
   end
 
