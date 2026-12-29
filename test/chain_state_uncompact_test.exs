@@ -364,7 +364,8 @@ defmodule ChainStateUncompactTest do
       end
 
       {_l1, _o1, shared_after, _r1} = CMerkleTree.nif_stats()
-      assert shared_after == shared_before
+      # <= accounts for asynchronous NIF resource destructors from earlier tests.
+      assert shared_after <= shared_before
     end
 
     test "legacy raw slot list with duplicate keys compacts via fallback using last value" do

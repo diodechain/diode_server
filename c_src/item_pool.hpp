@@ -38,7 +38,7 @@ public:
 
     /** New leaf node (empty bucket); refcnt starts at 0 — caller links via set_left/set_right/root. */
     ItemId alloc_leaf(Tree &tree);
-    ItemId alloc_leaf_nolock(Tree &tree);
+    ItemId alloc_leaf_nolock(Tree &tree, bool with_bucket = true);
 
     /** Decrement ref; when zero, recursively release children and free slot. */
     void decr_ref(ItemId id);

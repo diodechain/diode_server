@@ -230,6 +230,99 @@ int test_difference_stress() {
     return 0;
 }
 
+int test_small_key() {
+    auto make_bin = [](size_t len, uint8_t seed) {
+        bin_t b(len);
+        for (size_t i = 0; i < len; i++) {
+            b[i] = static_cast<uint8_t>((seed + i * 37) & 0xFF);
+        }
+        return b;
+    };
+
+    const size_t lens[] = {0, 20, 32, 33, 128};
+    for (size_t li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
+        size_t len = lens[li];
+        bin_t raw = make_bin(len, static_cast<uint8_t>(li + 1));
+        SmallKey k1(raw);
+        if (k1.size() != len || k1 != raw) {
+            std::cout << "test_small_key: ctor mismatch len=" << len << std::endl;
+            return 1;
+        }
+        // Copy ctor
+        SmallKey k2(k1);
+        if (k2 != k1 || k2.size() != len) {
+            std::cout << "test_small_key: copy ctor mismatch len=" << len << std::endl;
+            return 1;
+        }
+        // Move ctor
+        SmallKey k3(std::move(k2));
+        if (k3 != k1 || k3.size() != len || k2.size() != 0) {
+            std::cout << "test_small_key: move ctor mismatch len=" << len << std::endl;
+            return 1;
+        }
+        // Cross-boundary copy/move assign (inline <-> heap)
+        SmallKey small(make_bin(20, 99));
+        SmallKey big(make_bin(64, 77));
+        small = k1;
+        big = k1;
+        if (small != k1 || big != k1) {
+            std::cout << "test_small_key: copy assign mismatch len=" << len << std::endl;
+            return 1;
+        }
+        SmallKey moved_into_big(make_bin(128, 55));
+        moved_into_big = std::move(small);
+        SmallKey moved_into_small(make_bin(12, 44));
+        moved_into_small = std::move(big);
+        if (moved_into_big != k1 || moved_into_small != k1) {
+            std::cout << "test_small_key: move assign mismatch len=" << len << std::endl;
+            return 1;
+        }
+        // Self-assign
+        SmallKey &self_ref = moved_into_big;
+        moved_into_big = self_ref;
+        if (moved_into_big != k1) {
+            std::cout << "test_small_key: self assign mismatch len=" << len << std::endl;
+            return 1;
+        }
+    }
+
+    // Compare ordering across inline/heap boundary
+    SmallKey a20(make_bin(20, 1));
+    SmallKey a32(make_bin(32, 1));
+    SmallKey a33(make_bin(33, 1));
+    SmallKey a128(make_bin(128, 1));
+    if (!(a20 < a32 && a32 < a33 && a33 < a128 && a128 > a20)) {
+        std::cout << "test_small_key: compare order mismatch" << std::endl;
+        return 1;
+    }
+
+    // Tree insert / get / delete with 33B and 128B heap-backed keys
+    Tree tree;
+    bin_t k33 = make_bin(33, 10);
+    bin_t k128 = make_bin(128, 20);
+    uint256_t v33 = hash(k33);
+    uint256_t v128 = hash(k128);
+    tree.insert_item(k33, v33);
+    tree.insert_item(k128, v128);
+    if (tree.size() != 2) {
+        std::cout << "test_small_key: tree size != 2" << std::endl;
+        return 1;
+    }
+    pair_t *p33 = tree.get_item(bin_t(k33));
+    pair_t *p128 = tree.get_item(bin_t(k128));
+    if (!p33 || p33->value != v33 || !p128 || p128->value != v128) {
+        std::cout << "test_small_key: tree get mismatch" << std::endl;
+        return 1;
+    }
+    tree.delete_item(k33);
+    if (tree.size() != 1 || tree.get_item(bin_t(k33)) != nullptr) {
+        std::cout << "test_small_key: tree delete mismatch" << std::endl;
+        return 1;
+    }
+    std::cout << "small_key ok" << std::endl;
+    return 0;
+}
+
 static int verify_diff_visit_exact(const char *label, Tree &a, Tree &b) {
     std::map<bin_t, uint256_t> map_a;
     std::map<bin_t, uint256_t> map_b;
@@ -723,6 +816,7 @@ int main(int argc, char *argv[]) {
     if (test3(1024, "0xcad280c10f8529ad36bce8e3b03a464987c6d4286c21bfcba0a76acd237e9025", 512)) return 1;
     if (test2(1000000, "0x3f7fc2e10181d3936167cf16dbb8efd40f9d8703402c630a95eb1182bd0dcc70")) return 1;
     if (test4(1024)) return 1;
+    if (test_small_key()) return 1;
     if (test_diff_visit_exact()) return 1;
     if (test_preallocator_stripes()) return 1;
     if (test_difference_stress()) return 1;
